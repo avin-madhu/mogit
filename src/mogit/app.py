@@ -248,6 +248,8 @@ class MainScreen(Screen[None]):
 
     def _update_art(self) -> None:
         """Lay out and label the art tile, and only animate it while it is on screen."""
+        if not hasattr(self, "tile"):  # focus can arrive before on_mount has built the tile
+            return
         mode = self.art_mode
         self.set_class(mode == "off", "-art-off")
         self.set_class(mode == "big", "-art-big")
