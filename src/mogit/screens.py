@@ -17,7 +17,7 @@ from textual.widgets import Input, Static
 from . import palette as p
 
 _MODAL_CSS = """
-ConfirmScreen, PromptScreen, HelpScreen {
+ConfirmScreen, PromptScreen, HelpScreen, ThemeScreen {
     align: center middle;
     background: $background 70%;
 }
@@ -162,7 +162,8 @@ HELP = [
         [
             ("↑ ↓  j k", "move"),
             ("g  G", "first / last"),
-            ("tab", "local ⇄ remote"),
+            ("tab", "next view (shift+tab: back)"),
+            ("1 2 3", "local / remote / cleanup"),
             ("/", "filter (esc clears)"),
             ("s", "sort: recent / name"),
             ("i", "toggle detail pane"),
@@ -185,8 +186,17 @@ HELP = [
         [
             ("space", "mark / unmark"),
             ("x", "mark all merged + gone"),
+            ("a", "cleanup: mark everything"),
+            ("d", "delete the marked ones"),
             ("esc", "clear marks"),
-            ("✓", "remote: you have it locally"),
+        ],
+    ),
+    (
+        "Look",
+        [
+            ("t", "pick a theme"),
+            ("v", "art tile: small / large / off"),
+            ("V", "next 3D shape"),
         ],
     ),
     (
@@ -206,9 +216,17 @@ HELP = [
 
 class HelpScreen(ModalScreen[None]):
     DEFAULT_CSS = _MODAL_CSS + """
-    HelpScreen .dialog { width: 84; }
+    HelpScreen .dialog { width: 88; overflow-y: auto; scrollbar-size-vertical: 1; }
+    HelpScreen .dialog Static { height: auto; }
     """
-    BINDINGS = [Binding("escape,q,question_mark,enter", "close", show=False)]
+    BINDINGS = [
+        Binding("escape,q,question_mark,enter", "close", show=False),
+        Binding("down,j", "scroll(2)", show=False),
+        Binding("up,k", "scroll(-2)", show=False),
+    ]
+
+    def action_scroll(self, amount: int) -> None:
+        self.query_one(".dialog").scroll_relative(y=amount, animate=False)
 
     def compose(self) -> ComposeResult:
         columns = Table.grid(expand=True, padding=(0, 3))
@@ -237,4 +255,74 @@ class HelpScreen(ModalScreen[None]):
         yield dialog
 
     def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class ThemeScreen(ModalScreen[str | None]):
+    """Theme picker. Moving the cursor previews the theme on the whole app."""
+
+    DEFAULT_CSS = _MODAL_CSS + """
+    ThemeScreen { background: $background 35%; }
+    ThemeScreen .dialog { width: 56; }
+    """
+    BINDINGS = [
+        Binding("up,k", "move(-1)", show=False),
+        Binding("down,j", "move(1)", show=False),
+        Binding("enter,space", "choose", show=False),
+        Binding("escape,q,t", "cancel", show=False),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._original = p.current
+        self._cursor = p.NAMES.index(p.current)
+
+    def compose(self) -> ComposeResult:
+        dialog = Vertical(Static(id="themes"), Static(id="theme-hints", classes="hints"), classes="dialog")
+        dialog.border_title = "Theme"
+        yield dialog
+
+    def on_mount(self) -> None:
+        self.repaint()
+
+    def repaint(self) -> None:
+        """Redraw the list in the (possibly just changed) active theme."""
+        table = Table.grid(expand=True, padding=(0, 1))
+        table.add_column(width=1)
+        table.add_column(no_wrap=True, min_width=10)
+        table.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+        table.add_column(no_wrap=True, justify="right")
+        for index, name in enumerate(p.NAMES):
+            palette = p.PALETTES[name]
+            selected = index == self._cursor
+            swatch = Text()
+            for colour in palette.accents:
+                swatch.append("●", style=Style(color=colour, bgcolor=palette.surface))
+            swatch.append(" ", style=Style(bgcolor=palette.surface))
+            name_style = Style(color=p.TEXT, bold=True) if selected else Style(color=p.MUTED)
+            label = Text(palette.label, style=name_style)
+            if name == self._original:  # the theme that was in use when the picker opened
+                label.append(" ✓", style=p.GREEN)
+            table.add_row(
+                Text("▌" if selected else " ", style=p.BLUE),
+                label,
+                Text(palette.blurb, style=p.MUTED if selected else p.FAINT),
+                swatch,
+                style=Style(bgcolor=p.CURSOR) if selected else None,
+            )
+        self.query_one("#themes", Static).update(table)
+        self.query_one("#theme-hints", Static).update(
+            _hints(("enter", "Use theme"), ("↑↓", "Preview"), ("esc", "Cancel"))
+        )
+
+    def action_move(self, delta: int) -> None:
+        self._cursor = (self._cursor + delta) % len(p.NAMES)
+        self.app.set_palette(p.NAMES[self._cursor])  # repaints every screen, this one included
+
+    def action_choose(self) -> None:
+        self.dismiss(p.NAMES[self._cursor])
+
+    def action_cancel(self) -> None:
+        if p.current != self._original:
+            self.app.set_palette(self._original)
         self.dismiss(None)

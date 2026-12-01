@@ -62,6 +62,18 @@ class Branch:
         """Safe-to-clean-up candidate: fully merged, or its upstream was deleted."""
         return not self.is_base and not self.is_current and (self.merged or self.upstream_gone)
 
+    def no_remote(self, on_remote: set[str]) -> bool:
+        """True when no remote has this branch: its upstream was deleted, or it was never pushed.
+
+        ``on_remote`` holds the names of every remote branch, so a branch that
+        exists on the remote but was never set to track it still counts as pushed.
+        """
+        if self.is_remote:
+            return False
+        if self.upstream_gone:
+            return True
+        return not self.upstream and self.name not in on_remote
+
     @property
     def upstream_leaf(self) -> str:
         if self.upstream and self.remote and self.upstream.startswith(self.remote + "/"):
@@ -116,6 +128,22 @@ class RepoState:
     @property
     def remote(self) -> list[Branch]:
         return [b for b in self.branches if b.is_remote]
+
+    @property
+    def cleanup(self) -> list[Branch]:
+        """Local branches worth deleting: merged into the base, or with no branch on a remote.
+
+        Never includes the base branch, the checked-out branch, or one checked
+        out in another worktree: git would refuse to delete those anyway.
+        """
+        on_remote = {b.leaf for b in self.branches if b.is_remote}
+        found = []
+        for branch in self.local:
+            if branch.is_base or branch.is_current or branch.worktree:
+                continue
+            if branch.merged or branch.no_remote(on_remote):
+                found.append(branch)
+        return found
 
     def find(self, name: str) -> Branch | None:
         return next((b for b in self.branches if b.name == name), None)

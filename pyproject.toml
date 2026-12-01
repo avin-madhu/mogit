@@ -1,6 +1,6 @@
 [project]
 name = "mogit"
-version = "0.1.0"
+version = "0.2.0"
 description = "A branch-first git TUI"
 readme = "README.md"
 requires-python = ">=3.13"

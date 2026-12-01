@@ -250,7 +250,36 @@ def _commit_table(detail: Detail) -> Table:
     return table
 
 
-def detail_view(branch: Branch, state: RepoState, detail: Detail | None) -> RenderableType:
+def cleanup_verdict(branch: Branch, state: RepoState) -> list[RenderableType]:
+    """Why a branch is in the Cleanup tab, and what deleting it would cost."""
+    base = state.base or "the base branch"
+    lines: list[RenderableType] = [_label("clean-up")]
+    if branch.upstream_gone:
+        where = Text.assemble(("remote branch deleted", p.RED), (f" · was {branch.upstream}", p.MUTED))
+    elif not branch.upstream:
+        where = Text("never pushed · no branch on any remote", style=p.MUTED)
+    else:
+        where = Text.assemble(("still on the remote as ", p.MUTED), (branch.upstream, p.TEXT))
+    if branch.merged:
+        lines.append(Text.assemble(("✓ safe to delete", Style(color=p.GREEN, bold=True)), (f" · merged into {base}", p.MUTED)))
+        lines.append(where)
+        return lines
+    count = branch.base_ahead
+    if count:
+        plural = "" if count == 1 else "s"
+        what = f"{count} commit{plural} not in {base}"
+    else:
+        what = f"not merged into {base}"
+    lines.append(Text.assemble(("! deleting loses work", Style(color=p.YELLOW, bold=True)), (f" · {what}", p.MUTED)))
+    lines.append(where)
+    if branch.upstream_gone or not branch.upstream:
+        lines.append(Text("this machine has the only copy", style=p.RED))
+    return lines
+
+
+def detail_view(
+    branch: Branch, state: RepoState, detail: Detail | None, *, cleanup: bool = False
+) -> RenderableType:
     pills = Text(no_wrap=True)
     if branch.is_current:
         pills.append_text(pill("current", p.GREEN, p.GREEN_TINT))
@@ -278,6 +307,8 @@ def detail_view(branch: Branch, state: RepoState, detail: Detail | None) -> Rend
     meta.append(f"  {relative_time(branch.timestamp, long=True)}", style=p.FAINT)
 
     parts: list[RenderableType] = [title, meta, Text(branch.subject, style=p.TEXT), Text()]
+    if cleanup and not branch.is_remote:
+        parts += [*cleanup_verdict(branch, state), Text()]
     parts += _upstream_section(branch)
     if branch.worktree:
         parts += [Text(), _label("worktree"), Text(branch.worktree, style=p.MUTED)]

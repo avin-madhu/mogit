@@ -15,14 +15,19 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Footer, Input, Label, Static
 
+from . import art, config
 from . import palette as p
+from .art import ArtTile
 from .git import Branch, Detail, GitError, Repo, RepoState
 from .render import detail_view, empty_detail, fuzzy, topbar
-from .screens import ConfirmScreen, HelpScreen, PromptScreen
+from .screens import ConfirmScreen, HelpScreen, PromptScreen, ThemeScreen
 from .widgets import BranchList, FilterInput
 
 _FOLLOW_HEAD = "\0head"
-_NARROW = 96
+_NARROW = 96  # below this width the side column is hidden
+_SHORT = 24  # below this height the art tile is hidden
+VIEWS = ("local", "remote", "cleanup")
+ART_MODES = ("tile", "big", "off")  # v cycles through these
 
 
 def _plural(count: int, word: str) -> str:
@@ -88,22 +93,33 @@ MainScreen {
 #left {
     width: 3fr;
     background: $surface;
-    border: round #2a3047;
-    border-title-color: #8189a8;
-    border-subtitle-color: #4d5575;
+    border: round $mogit-border;
+    border-title-color: $mogit-muted;
+    border-subtitle-color: $mogit-faint;
 }
 #left:focus-within {
     border: round $primary;
 }
-#right {
+#side {
     width: 2fr;
     min-width: 38;
     margin-left: 1;
+}
+#right {
+    height: 3fr;
     padding: 0 2;
     background: $surface;
-    border: round #2a3047;
-    border-title-color: #8189a8;
+    border: round $mogit-border;
+    border-title-color: $mogit-muted;
     scrollbar-size-vertical: 1;
+}
+#art {
+    height: 2fr;
+    min-height: 8;
+    background: $surface;
+    border: round $mogit-border;
+    border-title-color: $mogit-muted;
+    border-subtitle-color: $mogit-faint;
 }
 #detail {
     height: auto;
@@ -128,8 +144,18 @@ MainScreen {
     width: 1fr;
     background: $panel;
 }
-MainScreen.-narrow #right, MainScreen.-no-detail #right {
+MainScreen.-narrow #side, MainScreen.-no-detail #side {
     display: none;
+}
+MainScreen.-short #art, MainScreen.-art-off #art {
+    display: none;
+}
+MainScreen.-art-big #right {
+    display: none;
+}
+MainScreen.-art-big #art {
+    display: block;
+    height: 1fr;
 }
 """
 
@@ -139,17 +165,25 @@ class MainScreen(Screen[None]):
         Binding("enter", "switch", "Switch"),
         Binding("n", "new", "New"),
         Binding("d", "delete", "Delete"),
-        Binding("r", "rename", "Rename"),
         Binding("space", "mark", "Mark"),
         Binding("f", "fetch", "Fetch"),
         Binding("p", "pull", "Pull"),
         Binding("P", "push", "Push"),
         Binding("slash", "filter", "Filter", key_display="/"),
-        Binding("tab", "toggle_view", "Local/Remote", priority=True),
+        Binding("tab", "cycle_view(1)", "Views", priority=True),
+        Binding("t", "theme", "Theme"),
         Binding("question_mark", "help", "Help", key_display="?"),
         Binding("q", "app.quit", "Quit"),
+        Binding("shift+tab", "cycle_view(-1)", show=False, priority=True),
+        Binding("1", "view('local')", show=False),
+        Binding("2", "view('remote')", show=False),
+        Binding("3", "view('cleanup')", show=False),
+        Binding("r", "rename", show=False),
         Binding("minus", "previous", show=False),
         Binding("x", "mark_stale", show=False),
+        Binding("a", "mark_all", show=False),
+        Binding("v", "toggle_art", show=False),
+        Binding("V", "next_shape", show=False),
         Binding("u", "undo", show=False),
         Binding("y", "copy", show=False),
         Binding("s", "sort", show=False),
@@ -163,9 +197,11 @@ class MainScreen(Screen[None]):
         Binding("escape", "escape", show=False),
     ]
 
-    def __init__(self, repo: Repo) -> None:
+    def __init__(self, repo: Repo, *, art_mode: str = "tile", shape: str = art.DEFAULT_SHAPE) -> None:
         super().__init__()
         self.repo = repo
+        self.art_mode = art_mode if art_mode in ART_MODES else "tile"
+        self._shape = shape
         self.state: RepoState | None = None
         self.view = "local"
         self.sort = "recent"
@@ -188,21 +224,50 @@ class MainScreen(Screen[None]):
                     yield Label("/")
                     yield FilterInput(placeholder="type to filter", id="filter", compact=True)
                 yield BranchList(id="branches")
-            with VerticalScroll(id="right", can_focus=False):
-                yield Static(id="detail")
+            with Vertical(id="side"):
+                with VerticalScroll(id="right", can_focus=False):
+                    yield Static(id="detail")
+                yield ArtTile(self._shape, id="art")
         yield Footer(show_command_palette=False)
 
     def on_mount(self) -> None:
         self.blist = self.query_one(BranchList)
+        self.tile = self.query_one(ArtTile)
         self.query_one("#right").border_title = "Details"
         self.blist.focus()
         self._update_chrome()
+        self._update_art()
         self.set_interval(0.1, self._tick)
         self.refresh_state(True)
 
     def on_resize(self, event: events.Resize) -> None:
         self.set_class(event.size.width < _NARROW, "-narrow")
+        self.set_class(event.size.height < _SHORT, "-short")
         self._update_topbar()
+        self._update_art()
+
+    def _update_art(self) -> None:
+        """Lay out and label the art tile, and only animate it while it is on screen."""
+        mode = self.art_mode
+        self.set_class(mode == "off", "-art-off")
+        self.set_class(mode == "big", "-art-big")
+        hidden = (
+            mode == "off"
+            or self.has_class("-narrow")
+            or self.has_class("-no-detail")
+            or (mode == "tile" and self.has_class("-short"))
+        )
+        self.tile.playing = not hidden and self.app.app_focus
+        self.tile.border_title = art.label(self.tile.shape_name)
+        self.tile.border_subtitle = "V next · v " + ("hide" if mode == "big" else "larger")
+
+    def repaint(self) -> None:
+        """Redraw everything hand-coloured, after the theme changed."""
+        self._update_chrome()
+        self._update_topbar()
+        self.blist.refresh()
+        self.tile.retheme()
+        self._show_detail(self.blist.current)
 
     def _tick(self) -> None:
         if self.busy:
@@ -249,19 +314,25 @@ class MainScreen(Screen[None]):
         if state is None:
             return
         remote = self.view == "remote"
-        rows = state.remote if remote else state.local
+        cleanup = self.view == "cleanup"
+        rows = state.remote if remote else state.cleanup if cleanup else state.local
         if self.filter_text:
             rows = [b for b in rows if fuzzy(self.filter_text, b.name) is not None]
         if self.sort == "name":
             rows = sorted(rows, key=lambda b: b.name.lower())
         else:
             rows = sorted(rows, key=lambda b: -b.timestamp)
-        rows.sort(key=lambda b: not b.is_current)  # stable: current branch first
+        if cleanup:
+            rows.sort(key=lambda b: not b.merged)  # stable: the safe ones first
+        else:
+            rows.sort(key=lambda b: not b.is_current)  # stable: current branch first
 
         if self.filter_text:
             empty = f'No branches match "{self.filter_text}"'
         elif remote:
             empty = "No remote branches · f fetches"
+        elif cleanup:
+            empty = "Nothing to clean up · every other branch is unmerged and on a remote"
         else:
             empty = "No branches yet"
         if keep is None and self.blist.current is not None:
@@ -278,17 +349,25 @@ class MainScreen(Screen[None]):
 
     def _update_chrome(self) -> None:
         left = self.query_one("#left")
-        local = len(self.state.local) if self.state else 0
-        remote = len(self.state.remote) if self.state else 0
+        state = self.state
+        counts = {
+            "local": len(state.local) if state else 0,
+            "remote": len(state.remote) if state else 0,
+            "cleanup": len(state.cleanup) if state else 0,
+        }
         on, off = f"bold {p.BLUE}", p.FAINT
-        is_local = self.view == "local"
-        left.border_title = (
-            f"[{on if is_local else off}]Local {local}[/]"
-            f" [{p.BORDER}]│[/] "
-            f"[{off if is_local else on}]Remote {remote}[/]"
+        left.border_title = f" [{p.BORDER}]│[/] ".join(
+            f"[{on if view == self.view else off}]{view.capitalize()} {counts[view]}[/]" for view in VIEWS
         )
         notes = [f"sort: {self.sort}"]
-        if self.filter_text and self.state:
+        if self.view == "cleanup" and state:
+            safe = sum(1 for b in self.blist.rows if b.merged)
+            risky = len(self.blist.rows) - safe
+            if risky:
+                notes.insert(0, f"[{p.YELLOW}]{risky} with unmerged work[/]")
+            if safe:
+                notes.insert(0, f"[{p.PURPLE}]{safe} merged[/]")
+        if self.filter_text and state:
             notes.insert(0, f"{len(self.blist.rows)} shown")
         if self.blist.marked:
             notes.insert(0, f"[{p.YELLOW}]◆ {len(self.blist.marked)} marked[/]")
@@ -327,7 +406,7 @@ class MainScreen(Screen[None]):
             return
         key = self._detail_key(branch)
         cached = self._detail_cache.get(key)
-        body.update(detail_view(branch, self.state, cached))
+        body.update(detail_view(branch, self.state, cached, cleanup=self.view == "cleanup"))
         self.query_one("#right").scroll_home(animate=False)
         if cached is None:
             base_ref = self.state.base_ref
@@ -349,7 +428,9 @@ class MainScreen(Screen[None]):
         self._detail_cache[key] = detail
         branch = self.blist.current
         if branch is not None and self.state is not None and self._detail_key(branch) == key:
-            self.query_one("#detail", Static).update(detail_view(branch, self.state, detail))
+            self.query_one("#detail", Static).update(
+                detail_view(branch, self.state, detail, cleanup=self.view == "cleanup")
+            )
 
     # --------------------------------------------------------- git runner
 
@@ -449,8 +530,8 @@ class MainScreen(Screen[None]):
 
         def go(run: Callable[[], str], on_error) -> None:
             self._pending_focus = target
-            if self._start(label, run, on_error=on_error) and self.view == "remote":
-                self.view = "local"
+            if self._start(label, run, on_error=on_error) and self.view != "local":
+                self.view = "local"  # the branch you land on is listed there
                 self.blist.set_marks(set())
 
         def blocked(error: GitError) -> bool:
@@ -647,7 +728,8 @@ class MainScreen(Screen[None]):
 
         self._pending_focus = batch[0][0]
         if self._start("restoring", run):
-            self.view = "local"
+            if self.view == "remote":
+                self.view = "local"
         else:
             self._undo.append(batch)
 
@@ -666,7 +748,7 @@ class MainScreen(Screen[None]):
         if self.state is None:
             return
         if self.view == "remote":
-            self.notify("Clean-up works on local branches · tab switches", severity="warning")
+            self.notify("Clean-up works on local branches · 3 opens the Cleanup tab", severity="warning")
             return
         stale = {b.name for b in self.blist.rows if b.stale and not b.worktree}
         if not stale:
@@ -675,6 +757,26 @@ class MainScreen(Screen[None]):
         self.blist.set_marks(stale)
         self._update_chrome()
         self.notify(f"Marked {_plural(len(stale), 'merged or gone branch')} · d deletes them")
+
+    def action_mark_all(self) -> None:
+        if self.state is None:
+            return
+        if self.view != "cleanup":
+            self.notify("a marks every branch in the Cleanup tab · 3 opens it", severity="warning")
+            return
+        names = {b.name for b in self.blist.rows}
+        if not names:
+            self.notify("Nothing to clean up")
+            return
+        if self.blist.marked == names:  # pressing a again clears
+            self.blist.set_marks(set())
+            self._update_chrome()
+            return
+        self.blist.set_marks(names)
+        self._update_chrome()
+        risky = sum(1 for b in self.blist.rows if not b.merged)
+        note = f" · {risky} with unmerged work" if risky else ""
+        self.notify(f"Marked {_plural(len(names), 'branch')}{note} · d deletes them")
 
     def action_escape(self) -> None:
         bar = self.query_one("#filterbar")
@@ -703,8 +805,13 @@ class MainScreen(Screen[None]):
                 self.query_one("#filterbar").remove_class("-on")
             self.blist.focus()
 
-    def action_toggle_view(self) -> None:
-        self.view = "remote" if self.view == "local" else "local"
+    def action_cycle_view(self, step: int) -> None:
+        self.action_view(VIEWS[(VIEWS.index(self.view) + step) % len(VIEWS)])
+
+    def action_view(self, view: str) -> None:
+        if view == self.view or view not in VIEWS:
+            return
+        self.view = view
         self.blist.set_marks(set())
         self.blist.cursor = 0
         self._rebuild(keep="")
@@ -715,6 +822,34 @@ class MainScreen(Screen[None]):
 
     def action_toggle_detail(self) -> None:
         self.toggle_class("-no-detail")
+        self._update_art()
+
+    def action_toggle_art(self) -> None:
+        """Cycle the art tile: small tile, large (in place of the details), off."""
+        self.art_mode = ART_MODES[(ART_MODES.index(self.art_mode) + 1) % len(ART_MODES)]
+        self._update_art()
+        config.save(art=self.art_mode)
+        if self.art_mode != "off" and not self.tile.playing:
+            self.notify("The art tile needs a larger window (and the side column, i) to show")
+
+    def action_next_shape(self) -> None:
+        if self.art_mode == "off":
+            self.action_toggle_art()
+        self.tile.next_shape()
+
+    def on_art_tile_shape_changed(self, event: ArtTile.ShapeChanged) -> None:
+        self._update_art()
+        config.save(shape=event.name)
+
+    def action_theme(self) -> None:
+        before = p.current
+
+        def answered(name: str | None) -> None:
+            if name and name != before:
+                config.save(theme=name)
+                self.notify(f"Theme: {p.PALETTES[name].label}")
+
+        self.app.push_screen(ThemeScreen(), answered)
 
     def action_scroll_detail(self, amount: int) -> None:
         self.query_one("#right").scroll_relative(y=amount, animate=False)
@@ -825,18 +960,49 @@ class MogitApp(App[None]):
     ENABLE_COMMAND_PALETTE = False
     CSS = MAIN_CSS
 
-    def __init__(self, repo: Repo) -> None:
+    def __init__(self, repo: Repo, *, theme: str | None = None, art_mode: str | None = None) -> None:
+        """``theme`` and ``art_mode`` override the saved settings for this run only."""
+        settings = config.load()
+        if theme not in p.PALETTES:
+            theme = settings.get("theme")
+        p.apply(theme if theme in p.PALETTES else p.DEFAULT)  # before anything is drawn
         super().__init__()
         self.repo = repo
+        saved = settings.get("art", "tile")
+        if isinstance(saved, bool):  # written by an earlier version
+            saved = "tile" if saved else "off"
+        self._art_mode = art_mode if art_mode in ART_MODES else saved if saved in ART_MODES else "tile"
+        self._shape = str(settings.get("shape", art.DEFAULT_SHAPE))
+
+    def get_theme_variable_defaults(self) -> dict[str, str]:
+        return dict(p.VARIABLE_DEFAULTS)
 
     def get_default_screen(self) -> Screen:
-        return MainScreen(self.repo)
+        return MainScreen(self.repo, art_mode=self._art_mode, shape=self._shape)
 
     def on_mount(self) -> None:
-        self.register_theme(p.THEME)
-        self.theme = "mogit"
+        for theme in p.THEMES:
+            self.register_theme(theme)
+        self.theme = p.theme_name(p.current)
+
+    def set_palette(self, name: str) -> None:
+        """Switch theme now: Textual's colours, then everything mogit draws by hand."""
+        p.apply(name)
+        self.theme = p.theme_name(p.current)
+        for screen in self.screen_stack:
+            repaint = getattr(screen, "repaint", None)
+            if repaint is not None:
+                repaint()
 
     def on_app_focus(self) -> None:
+        for screen in self.screen_stack:
+            if isinstance(screen, MainScreen):
+                screen._update_art()
         screen = self.screen
         if isinstance(screen, MainScreen):
             screen.refresh_if_idle()
+
+    def on_app_blur(self) -> None:
+        for screen in self.screen_stack:
+            if isinstance(screen, MainScreen):
+                screen._update_art()  # stop animating while the terminal is in the background

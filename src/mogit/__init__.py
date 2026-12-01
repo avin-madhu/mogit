@@ -5,13 +5,22 @@ from __future__ import annotations
 import argparse
 import sys
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 def main() -> None:
+    from .palette import NAMES as themes
+
     parser = argparse.ArgumentParser(prog="mogit", description="A branch-first git TUI.")
     parser.add_argument("path", nargs="?", default=".", help="repository to open (default: current directory)")
     parser.add_argument("--demo", action="store_true", help="open a throwaway demo repository")
+    parser.add_argument(
+        "--theme",
+        choices=themes,
+        metavar="NAME",
+        help=f"colour theme for this run: {', '.join(themes)} (press t inside mogit to pick and save one)",
+    )
+    parser.add_argument("--no-art", action="store_true", help="hide the rotating 3D art tile for this run")
     parser.add_argument("--version", action="version", version=f"mogit {__version__}")
     args = parser.parse_args()
 
@@ -32,6 +41,6 @@ def main() -> None:
 
     from .app import MogitApp
 
-    MogitApp(repo).run()
+    MogitApp(repo, theme=args.theme, art_mode="off" if args.no_art else None).run()
     if args.demo:
         print(f"Demo repository left at {repo.root.parent}")
