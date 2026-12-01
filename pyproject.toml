@@ -1,0 +1,16 @@
+[project]
+name = "mogit"
+version = "0.1.0"
+description = "A branch-first git TUI"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "textual>=8.2.8",
+]
+
+[project.scripts]
+mogit = "mogit:main"
+
+[build-system]
+requires = ["uv_build>=0.10.0,<0.11.0"]
+build-backend = "uv_build"
