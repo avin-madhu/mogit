@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 
 from rich.console import Group, RenderableType
 from rich.style import Style
@@ -10,7 +11,8 @@ from rich.table import Table
 from rich.text import Text
 
 from . import palette as p
-from .git import Branch, Detail, RepoState, relative_time
+from .git import Branch, CommitDetail, Detail, GraphCommit, RepoState, relative_time
+from .graph import GraphRow, RefLabel
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -330,3 +332,238 @@ def detail_view(
 
 def empty_detail(message: str) -> RenderableType:
     return Text(message, style=p.FAINT)
+
+
+# ----------------------------------------------------------- commit graph
+
+
+def lane_colour(lane: int) -> str:
+    """Each graph lane keeps one colour, so a line of work can be followed by eye."""
+    colours = (p.BLUE, p.PURPLE, p.GREEN, p.ORANGE, p.CYAN, p.YELLOW, p.RED)
+    return colours[lane % len(colours)]
+
+
+def ref_pill(label: RefLabel) -> Text:
+    if label.kind == "current":
+        text = pill(f"● {label.name}", p.GREEN, p.GREEN_TINT)
+    elif label.kind == "head":
+        text = pill("● HEAD", p.YELLOW, p.YELLOW_TINT)
+    elif label.kind == "local":
+        text = pill(label.name, p.BLUE, p.BLUE_TINT)
+    elif label.kind == "tag":
+        text = pill(label.name, p.YELLOW, p.YELLOW_TINT)
+    else:
+        text = pill(label.name, p.MUTED, p.MUTED_TINT)
+    for remote in label.remotes:  # the remote's copy sits on the same commit: one joined chip
+        text.append(f"{remote} ", style=Style(color=p.MUTED, bgcolor=p.MUTED_TINT))
+    return text
+
+
+def ref_pills(labels: list[RefLabel], budget: int) -> Text:
+    """As many ref pills as fit in ``budget`` cells (always the first), then "+N"."""
+    text = Text()
+    shown = 0
+    for label in labels:
+        piece = ref_pill(label)
+        if shown and text.cell_len + piece.cell_len + 1 > budget:
+            break
+        if shown:
+            text.append(" ")
+        text.append_text(piece)
+        shown += 1
+    if shown < len(labels):
+        text.append(f" +{len(labels) - shown}", style=p.FAINT)
+    return text
+
+
+def _button(key: str, label: str, action: str, *, primary: bool = False) -> Text:
+    """A key chip and its label; clicking either runs ``action``."""
+    click = {"@click": action}
+    if primary:
+        chip = Style(color=p.BG, bgcolor=p.BLUE, bold=True, meta=click)
+    else:
+        chip = Style(color=p.TEXT, bgcolor=p.BORDER, bold=True, meta=click)
+    word = Style(color=p.TEXT if primary else p.MUTED, meta=click)
+    return Text.assemble((f" {key} ", chip), (f" {label}", word))
+
+
+def _when(timestamp: int) -> str:
+    try:
+        return time.strftime("%a %d %b %Y, %H:%M", time.localtime(timestamp))
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _count(count: int, word: str) -> str:
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+_REF_NOTES = {
+    "current": "the branch you are on",
+    "head": "you are here, on no branch",
+    "local": "local branch",
+    "remote": "remote branch",
+    "tag": "tag",
+}
+_STATUS_COLOURS = {"A": "GREEN", "D": "RED", "M": "YELLOW", "R": "CYAN", "C": "CYAN", "T": "YELLOW"}
+_MAX_FILES = 30
+
+
+def _checkout_section(row: GraphRow, state: RepoState, detail: CommitDetail | None) -> list[RenderableType]:
+    """Where this commit stands relative to the files on disk right now."""
+    lines: list[RenderableType] = [_label("your checkout")]
+    if row.commit.head:
+        where = f"on {state.head}" if state.head else "on no branch (detached)"
+        lines.append(
+            Text.assemble(("● you are here", Style(color=p.GREEN, bold=True)), (f" · {where}", p.MUTED))
+        )
+        return lines
+    if detail is None or detail.ahead is None or detail.behind is None:
+        known = "in your current code" if row.on_head else "not in your current code"
+        lines.append(Text(known, style=p.MUTED))
+    elif not detail.ahead:
+        lines.append(
+            Text.assemble(
+                ("✓ in your current code", p.GREEN),
+                (f" · {_count(detail.behind, 'commit')} back", p.MUTED),
+            )
+        )
+    elif not detail.behind:
+        lines.append(
+            Text.assemble(
+                (f"↑ {_count(detail.ahead, 'commit')} ahead", Style(color=p.CYAN, bold=True)),
+                (" of where you are", p.MUTED),
+            )
+        )
+    else:
+        lines.append(
+            Text.assemble(
+                ("on another line of work", p.ORANGE),
+                (f" · {detail.ahead} you don't have, {detail.behind} of yours it lacks", p.MUTED),
+            )
+        )
+    lines.append(
+        Text.assemble(
+            ("enter", p.BLUE), (" moves your files here · ", p.FAINT), ("-", p.BLUE), (" comes back", p.FAINT)
+        )
+    )
+    return lines
+
+
+def _files_section(row: GraphRow, detail: CommitDetail) -> list[RenderableType]:
+    if not detail.files:
+        return [_label("changes"), Text("no file changes", style=p.FAINT)]
+    note = Text()
+    note.append(_count(len(detail.files), "file"), style=p.MUTED)
+    note.append(f"  +{detail.insertions}", style=p.GREEN)
+    note.append(f" -{detail.deletions}", style=p.RED)
+    if row.merge:
+        note.append("  vs first parent", style=p.FAINT)
+    table = Table.grid(expand=True, padding=(0, 1))
+    table.add_column(width=1)
+    table.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+    table.add_column(justify="right", no_wrap=True)
+    for change in detail.files[:_MAX_FILES]:
+        colour = getattr(p, _STATUS_COLOURS.get(change.status, "MUTED"))
+        stat = Text()
+        if change.insertions is None:
+            stat.append("binary", style=p.FAINT)
+        else:
+            if change.insertions:
+                stat.append(f"+{change.insertions}", style=p.GREEN)
+            if change.deletions:
+                stat.append(f" -{change.deletions}", style=p.RED)
+        table.add_row(
+            Text(change.status, style=Style(color=colour, bold=True)), Text(change.path, style=p.TEXT), stat
+        )
+    parts: list[RenderableType] = [_label("changes", note), table]
+    if len(detail.files) > _MAX_FILES:
+        parts.append(Text(f"… and {len(detail.files) - _MAX_FILES} more", style=p.FAINT))
+    return parts
+
+
+def commit_view(
+    row: GraphRow,
+    state: RepoState,
+    detail: CommitDetail | None,
+    known: dict[str, GraphCommit],
+) -> RenderableType:
+    """The details tile for one commit in the graph."""
+    commit = row.commit
+    pills = Text(no_wrap=True)
+    if commit.head:
+        pills.append_text(pill("you are here", p.GREEN, p.GREEN_TINT))
+    if row.merge:
+        pills.append(" ")
+        pills.append_text(pill("merge", p.PURPLE, p.PURPLE_TINT))
+    if not commit.parents:
+        pills.append(" ")
+        pills.append_text(pill("first commit", p.MUTED, p.MUTED_TINT))
+
+    title = Table.grid(expand=True)
+    title.add_column(ratio=1, overflow="fold")
+    title.add_column(justify="right", no_wrap=True)
+    title.add_row(Text(commit.subject, style=Style(color=p.TEXT, bold=True)), pills)
+
+    who = Text(overflow="ellipsis", no_wrap=True)
+    who.append(commit.author, style=p.TEXT)
+    if detail is not None and detail.email:
+        who.append(f"  <{detail.email}>", style=p.MUTED)
+    stamp = detail.authored if detail is not None and detail.authored else commit.timestamp
+    when = Text(overflow="ellipsis", no_wrap=True)
+    when.append(relative_time(stamp, long=True), style=p.MUTED)
+    when.append(f"  ·  {_when(stamp)}", style=p.FAINT)
+
+    parts: list[RenderableType] = [title, Text(commit.sha, style=p.BLUE, overflow="fold"), who, when]
+    if detail is not None and detail.committer and detail.committer != commit.author:
+        parts.append(Text(f"committed by {detail.committer}", style=p.FAINT))
+
+    buttons = Text(no_wrap=True, overflow="ellipsis")
+    if not commit.head:
+        buttons.append_text(_button("enter", "Go here", "screen.switch", primary=True))
+        buttons.append("  ")
+    buttons.append_text(_button("n", "Branch", "screen.new"))
+    buttons.append("  ")
+    buttons.append_text(_button("y", "Copy id", "screen.copy"))
+    parts += [Text(), buttons]
+
+    if detail is not None and detail.body:
+        parts += [Text(), Text(detail.body, style=p.MUTED)]
+
+    if row.labels:
+        refs = Table.grid(padding=(0, 2))
+        refs.add_column(no_wrap=True)
+        refs.add_column(no_wrap=True, overflow="ellipsis")
+        for label in row.labels:
+            note = _REF_NOTES[label.kind]
+            if label.remotes:
+                note += " · also on " + ", ".join(label.remotes)
+            refs.add_row(ref_pill(RefLabel(label.kind, label.name)), Text(note, style=p.FAINT))
+        parts += [Text(), _label("points here"), refs]
+
+    parts += [Text(), *_checkout_section(row, state, detail)]
+
+    parts += [Text(), _label("parent" if len(commit.parents) < 2 else "parents")]
+    if not commit.parents:
+        parts.append(Text("none · the history starts here", style=p.FAINT))
+    for sha in commit.parents:
+        parent = known.get(sha)
+        line = Text(no_wrap=True, overflow="ellipsis")
+        if parent is None:  # older than the part of the history that is loaded
+            line.append(sha[:7], style=p.FAINT)
+        else:
+            line.append(parent.short, style=Style(color=p.BLUE, meta={"@click": f"screen.jump('{sha}')"}))
+            line.append(f"  {parent.subject}", style=p.MUTED)
+        parts.append(line)
+
+    if detail is None:
+        parts += [Text(), _label("changes"), Text("loading…", style=p.FAINT)]
+        return Group(*parts)
+
+    if detail.contained:
+        on = Text(", ".join(detail.contained[:8]), style=p.MUTED)
+        if len(detail.contained) > 8:
+            on.append(f"  +{len(detail.contained) - 8} more", style=p.FAINT)
+        parts += [Text(), _label("on branches"), on]
+    parts += [Text(), *_files_section(row, detail)]
+    return Group(*parts)

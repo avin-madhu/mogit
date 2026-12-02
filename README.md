@@ -11,11 +11,15 @@ A branch-first git TUI, built with [Textual](https://textual.textualize.io/).
   your base branch (`+4 -2`, or a `merged` pill when it is safe to delete).
 - **Fast branch actions.** Switch, create, rename, delete, fetch, pull, push, merge and
   rebase are one key each. Undo brings deleted branches back.
-- **Three views.** Local branches, remote branches, and a Cleanup tab.
+- **Four views.** Local branches, remote branches, a Cleanup tab and a commit Graph.
+- **Commit graph.** Every branch and commit drawn as coloured lanes, with a details tile
+  for the highlighted commit. Double-click a commit (or press `enter`) and your files
+  move to that version; `-` brings you back.
 - **Cleanup tab.** Lists the local branches that are merged into the base branch or have
   no branch on any remote, and deletes them in bulk.
 - **Detail pane.** Divergence bar, diff size, and the commits that are not in the base
   branch yet.
+- **3D graph.** The same graph as a rotating tower of helix lanes, one key away.
 - **Themes.** Eight colour themes with a live preview; your choice is remembered.
 - **Art tile.** A rotating 3D shape drawn in shaded ASCII, for fun. It can be enlarged or
   switched off.
@@ -66,10 +70,10 @@ On a network that inspects TLS traffic, set `UV_NATIVE_TLS=1` before uv commands
 | --- | --- |
 | `↑` `↓` / `j` `k`, `g` `G` | Move, first / last |
 | `tab` / `shift+tab` | Next / previous view |
-| `1` `2` `3` | Local / Remote / Cleanup |
+| `1` `2` `3` `4` | Local / Remote / Cleanup / Graph |
 | `/` | Filter (fuzzy; `esc` clears) |
 | `enter` | Switch to the branch (remote branches get a tracking local branch) |
-| `-` | Switch to the previous branch |
+| `-` | Go back to where you were before |
 | `n` | New branch from the highlighted one |
 | `r` | Rename |
 | `d` | Delete the highlighted branch, or all marked ones |
@@ -81,7 +85,10 @@ On a network that inspects TLS traffic, set `UV_NATIVE_TLS=1` before uv commands
 | `p` | Pull the current branch, or fast-forward another without switching |
 | `P` | Push (sets upstream on the first push) |
 | `m` / `b` | Merge highlighted into current / rebase current onto highlighted |
-| `A` | Abort a merge or rebase in progress |
+| `c` | Graph: cherry-pick the commit onto the current branch |
+| `h`, `[` `]` | Graph: jump to where you are, previous / next branch tip |
+| `z` | Graph: 3D view on or off (`←` `→` turn, `space` pauses) |
+| `A` | Abort a merge, rebase or cherry-pick in progress |
 | `t` | Theme picker |
 | `v` / `V` | Art tile: small, large, off / next shape |
 | `s` `i` `y` `R` | Sort, toggle side column, copy name, refresh |
@@ -101,6 +108,29 @@ A typical clean-up is `3` `f` `x` `d` `y`: open the tab, fetch, mark every merge
 branch, delete, confirm. `a` marks everything in the list, including branches whose
 commits exist only on your machine; the delete dialog turns red for those. `u` undoes the
 delete. [More in the guide.](docs/guide.md#cleaning-up-branches)
+
+## The commit graph
+
+![The Graph tab](docs/graph.svg)
+
+Press `4` for the Graph tab. Each line of work has its own lane and colour, pills name
+the branches and tags, and the commits that are in your checked-out code are bright while
+the rest are dimmed. The tile on the right shows the highlighted commit: full id, author,
+date, message, parents, the branches that contain it and the files it changed.
+
+Click a commit to select it. Double-click it, press `enter`, or click **Go here** in the
+tile to move your files to that commit. If a branch points at the commit, mogit switches
+to that branch; otherwise it checks out the commit on its own (detached), without moving
+any branch. `-` takes you back. `n` starts a new branch from the commit, `c`
+cherry-picks it, and `s` chooses between all branches, local branches and the current
+branch. [More in the guide.](docs/guide.md#the-commit-graph)
+
+![The 3D graph](docs/graph3d.svg)
+
+Press `z` for the same graph in 3D: a turning tower where the first lane is the spine
+and every branch winds around it as a helix. It is only a different view, so every key,
+click and the commit tile work the same. `←` `→` turn it, `space` pauses it, `z` goes
+back to the flat graph.
 
 ## Themes
 

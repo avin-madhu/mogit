@@ -6,10 +6,11 @@ Everything mogit can do, and the command or key for each thing.
 - [Commands](#commands)
 - [The screen](#the-screen)
 - [Reading branch status](#reading-branch-status)
-- [Views: Local, Remote, Cleanup](#views-local-remote-cleanup)
+- [Views: Local, Remote, Cleanup, Graph](#views-local-remote-cleanup-graph)
 - [Working with branches](#working-with-branches)
 - [Syncing with the remote](#syncing-with-the-remote)
 - [Cleaning up branches](#cleaning-up-branches)
+- [The commit graph](#the-commit-graph)
 - [Themes](#themes)
 - [The art tile](#the-art-tile)
 - [Settings file](#settings-file)
@@ -73,7 +74,7 @@ If the folder is not a git repository, mogit prints git's message and exits with
   counts (`!` conflicted, `+` staged, `~` modified, `?` untracked), stash count (`≡`), a
   pill while a merge or rebase is in progress, and the base branch on the right. While
   git is working, the right side shows a spinner and what is running.
-- **Branch list**: one row per branch. The tabs in its title are the three views.
+- **Branch list**: one row per branch. The tabs in its title are the four views.
 - **Details**: everything about the highlighted branch. `J` and `K` scroll it, `i` hides
   the whole side column.
 - **Art tile**: a rotating 3D shape. See [The art tile](#the-art-tile).
@@ -129,19 +130,22 @@ The detail pane adds the last commit, a divergence bar against the base, the siz
 diff against the base (files, insertions, deletions) and the commit list. Commits with a
 green `●` are not in the base yet.
 
-## Views: Local, Remote, Cleanup
+## Views: Local, Remote, Cleanup, Graph
 
 | Key | Action |
 | --- | --- |
 | `tab` | Next view |
 | `shift+tab` | Previous view |
-| `1` `2` `3` | Jump to Local, Remote, Cleanup |
+| `1` `2` `3` `4` | Jump to Local, Remote, Cleanup, Graph |
 
 - **Local**: your local branches. The current branch is always first.
 - **Remote**: branches on your remotes, with the author of the last commit. `enter`
   checks one out as a local tracking branch. `d` deletes it on the remote.
 - **Cleanup**: local branches that are candidates for deletion. See
   [Cleaning up branches](#cleaning-up-branches).
+- **Graph**: every branch and commit drawn as a graph, with a tile of details for the
+  highlighted commit. `enter` or a double-click moves your files to that commit. See
+  [The commit graph](#the-commit-graph).
 
 In every view:
 
@@ -151,11 +155,11 @@ In every view:
 | `g` / `G` (or `home` / `end`) | First / last |
 | `pageup` / `pagedown` | Move a page |
 | `/` | Filter. Fuzzy, space-separated words must all match. `enter` keeps the filter and returns to the list, `esc` clears it. |
-| `s` | Sort by most recent commit, or by name |
+| `s` | Sort by most recent commit, or by name (in the Graph: which branches are drawn) |
 | `i` | Show or hide the side column |
 | `J` / `K` | Scroll the detail pane |
 | `R` | Re-read everything from git |
-| `y` | Copy the branch name to the clipboard |
+| `y` | Copy the branch name to the clipboard (in the Graph: the commit id) |
 
 mogit also refreshes by itself when its terminal window regains focus.
 
@@ -242,6 +246,117 @@ includes them, so read the red lines in the delete dialog before confirming. If 
 delete one by mistake, `u` brings it back for as long as mogit stays open; after that,
 `git reflog` still has the commit for a while.
 
+## The commit graph
+
+The **Graph** tab (`4`, or `tab` until it is selected) draws your branches and their
+commits as coloured lines, newest at the top. It uses the same layout as the other tabs:
+the list on the left, a tile with everything about the highlighted commit on the right.
+
+![The Graph tab](graph.svg)
+
+### Reading it
+
+- Each line of work has its own lane and colour. `●` is a commit, `○` is a merge commit.
+  A line that bends into another (`╯`) is where a branch started; a line that leaves a
+  merge (`╮`) is the branch that was merged in.
+- Pills name the branches and tags that point at a commit. The green pill with `●` is the
+  branch you are on. A grey remote name joined to a branch pill (`main` `origin`) means
+  the remote's copy is on the same commit; a remote branch on a different commit gets its
+  own grey pill (`origin/main`). Tags are yellow.
+- Commits that are part of the code you have checked out are bright. Everything else is
+  dimmed, so you can see at a glance what your files contain and what they do not.
+
+### The commit tile
+
+For the highlighted commit: the full commit id, author and email, date, the full message,
+the branches and tags that point at it, where it stands relative to your checkout
+(`in your current code · 7 commits back`, `3 commits ahead`, or on another line of
+work), its parents, every branch that contains it, and the files it changed with their
+line counts. A merge commit is compared with its first parent, which shows what the merge
+brought in.
+
+The tile has three buttons you can click: **Go here**, **Branch** and **Copy id**.
+Clicking a parent's id jumps to that commit.
+
+### Going to a commit
+
+| Key or click | Action |
+| --- | --- |
+| click | Highlight a commit |
+| double-click, `enter`, or the **Go here** button | Move your files to that commit |
+| `-` | Come back to where you were |
+| `h` | Put the cursor on the commit you are on |
+| `[` / `]` | Jump to the previous / next commit that has a branch or tag |
+
+What "go to" does depends on what is on the commit:
+
+- **A branch points at it**: mogit switches to that branch (`git switch`). A remote-only
+  branch is checked out as a local tracking branch.
+- **Several branches point at it**: mogit asks which one, and also offers the commit on
+  its own.
+- **No branch points at it**: mogit checks out the commit itself (`git switch --detach`).
+  Your files now match that commit and you are on no branch. The top bar shows
+  `detached` and the commit id. No branch is moved and nothing is lost: `-` takes you
+  back, or `enter` on any branch.
+
+If local changes are in the way, mogit offers to stash them first, as it does when
+switching branches.
+
+If you want to keep working from an old commit, press `n` to start a branch there. A
+commit made while on no branch is easy to lose once you switch away.
+
+### The 3D view
+
+Press `z` in the Graph tab to see the same graph in 3D, and `z` again to go back to the
+flat one. From any other tab, `z` opens the Graph tab in 3D. Your choice is remembered.
+
+![The 3D graph](graph3d.svg)
+
+The history becomes a slowly turning tower. The first lane is the spine; every other lane
+winds around it as a helix, leaving the spine where the branch started and curving back
+in where it was merged. Newest commits are at the top, under the spire; the first commit
+stands on the floor at the bottom.
+
+- Solid coloured lines are your branches, in the same colours as the flat graph. The side
+  that faces you is drawn heavier and brighter; the far side fades.
+- `●` is a commit and `○` a merge, each with a small ring around it. Branch and tag pills
+  sit next to their commits; those at the back of the tower are dimmed.
+- The bright ring with the two tilted, dashed rings marks the highlighted commit. Its id
+  and message are shown next to it and on the bottom line.
+- The dotted cage, the dust and the flares running up the lines are decoration.
+
+Everything works as in the flat graph: the same keys, the same commit tile on the right,
+the same filter. In addition:
+
+| Key or click | Action |
+| --- | --- |
+| click a commit or its label | Highlight it |
+| double-click | Go to it |
+| mouse wheel | Move up and down the history |
+| `←` / `→` | Turn the tower by hand |
+| `space` | Pause or resume the rotation |
+| `z` | Back to the flat graph |
+
+The 3D view only animates while you are looking at it, and stops when the terminal loses
+focus.
+
+### Other things you can do on a commit
+
+| Key | Action |
+| --- | --- |
+| `n` | New branch from this commit, and switch to it |
+| `c` | Cherry-pick: copy this commit onto the branch you are on |
+| `m` | Merge this commit (or the branch on it) into the current branch |
+| `b` | Rebase the current branch onto this commit |
+| `y` | Copy the full commit id |
+| `d` / `r` | Delete / rename the local branch that points at this commit |
+| `p` / `P` | Pull / push the branch you are on |
+| `s` | Choose what is drawn: all branches, local branches only, or just the current branch |
+| `/` | Filter by message, author, commit id or branch name |
+
+The graph shows the newest 2,000 commits. While a filter is active the lanes are hidden,
+because the commits between the matches are missing.
+
 ## Themes
 
 Press `t` to open the theme picker.
@@ -298,13 +413,15 @@ are not looking at it. `mogit --no-art` hides it for one run.
 
 ## Settings file
 
-mogit keeps three settings in a small JSON file:
+mogit keeps five settings in a small JSON file:
 
 ```json
 {
   "theme": "midnight",
   "art": "tile",
-  "shape": "branches"
+  "shape": "branches",
+  "graph": "all",
+  "graph_view": "flat"
 }
 ```
 
@@ -313,6 +430,8 @@ mogit keeps three settings in a small JSON file:
 | `theme` | a theme name from the table above | `t` |
 | `art` | `tile`, `big` or `off` | `v` |
 | `shape` | `branches`, `knot`, `donut` or `helix` | `V` |
+| `graph` | `all`, `local` or `current` | `s` in the Graph tab |
+| `graph_view` | `flat` or `3d` | `z` |
 
 | System | Location |
 | --- | --- |
@@ -332,7 +451,8 @@ the file resets everything to the defaults. Nothing is ever written into your re
   they went.
 - Deleting a remote branch always asks, says that it removes the branch for everyone, and
   refuses to delete the base branch.
-- Merge, rebase and abort ask before they run.
+- Going to a commit never moves or deletes a branch. `-` brings you back.
+- Merge, rebase, cherry-pick and abort ask before they run.
 - mogit never force-pushes, never rewrites history unless you ask for a rebase, and never
   runs a network command you did not press a key for.
 
@@ -344,18 +464,18 @@ the file resets everything to the defaults. Nothing is ever written into your re
 | `g` `G` / `home` `end` | First / last |
 | `pageup` `pagedown` | Move a page |
 | `tab` / `shift+tab` | Next / previous view |
-| `1` `2` `3` | Local / Remote / Cleanup |
+| `1` `2` `3` `4` | Local / Remote / Cleanup / Graph |
 | `/` | Filter (`esc` clears) |
-| `s` | Sort: recent or name |
+| `s` | Sort: recent or name. Graph: all, local or current branch |
 | `i` | Show or hide the side column |
 | `J` `K` | Scroll the detail pane |
-| `enter` | Switch to the branch |
-| `-` | Switch to the previous branch |
+| `enter` | Switch to the branch. Graph: go to the commit |
+| `-` | Go back to where you were before |
 | `n` | New branch from the highlighted one |
 | `r` | Rename |
 | `d` | Delete the highlighted branch, or all marked ones |
 | `u` | Undo the last delete |
-| `y` | Copy the branch name |
+| `y` | Copy the branch name. Graph: the commit id |
 | `space` | Mark or unmark |
 | `x` | Mark every merged or gone branch |
 | `a` | Cleanup view: mark everything, or clear |
@@ -365,7 +485,12 @@ the file resets everything to the defaults. Nothing is ever written into your re
 | `P` | Push (sets the upstream on the first push) |
 | `m` | Merge the highlighted branch into the current one |
 | `b` | Rebase the current branch onto the highlighted one |
-| `A` | Abort a merge or rebase in progress |
+| `c` | Graph: cherry-pick the commit onto the current branch |
+| `h` | Graph: jump to the commit you are on |
+| `[` `]` | Graph: previous / next branch tip |
+| `z` | Graph: 3D view on or off |
+| `←` `→` / `space` | 3D graph: turn it by hand / pause the rotation |
+| `A` | Abort a merge, rebase or cherry-pick in progress |
 | `R` | Refresh |
 | `t` | Theme picker |
 | `v` | Art tile: small, large, off |

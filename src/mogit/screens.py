@@ -1,4 +1,4 @@
-"""Modal dialogs: confirm, text prompt, help."""
+"""Modal dialogs: confirm, text prompt, pick one, help, themes."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from textual.widgets import Input, Static
 from . import palette as p
 
 _MODAL_CSS = """
-ConfirmScreen, PromptScreen, HelpScreen, ThemeScreen {
+ConfirmScreen, PromptScreen, HelpScreen, ThemeScreen, ChoiceScreen {
     align: center middle;
     background: $background 70%;
 }
@@ -156,6 +156,89 @@ class PromptScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class _Choices(Static):
+    """The option rows of a ChoiceScreen; a click picks the row under the mouse."""
+
+    def on_click(self, event) -> None:
+        event.stop()
+        self.screen.pick(event.y)  # type: ignore[attr-defined]
+
+
+class ChoiceScreen(ModalScreen[str | None]):
+    """Pick one of a few options. Dismisses with the option's key, or None."""
+
+    DEFAULT_CSS = _MODAL_CSS + """
+    ChoiceScreen #choices { margin-top: 1; }
+    """
+    BINDINGS = [
+        Binding("up,k", "move(-1)", show=False),
+        Binding("down,j", "move(1)", show=False),
+        Binding("enter,space", "choose", show=False),
+        Binding("escape,q", "cancel", show=False),
+    ]
+
+    def __init__(
+        self,
+        title: str,
+        body: RenderableType,
+        options: list[tuple[str, Text, str]],
+        *,
+        confirm: str = "Choose",
+    ) -> None:
+        """``options`` are (key, label, note) rows; the first is preselected."""
+        super().__init__()
+        self._title = title
+        self._body = body
+        self._options = options
+        self._confirm = confirm
+        self._cursor = 0
+
+    def compose(self) -> ComposeResult:
+        dialog = Vertical(
+            Static(self._body),
+            _Choices(id="choices"),
+            Static(_hints(("enter", self._confirm), ("↑↓", "Move"), ("esc", "Cancel")), classes="hints"),
+            classes="dialog",
+        )
+        dialog.border_title = self._title
+        yield dialog
+
+    def on_mount(self) -> None:
+        self._paint()
+
+    def _paint(self) -> None:
+        table = Table.grid(expand=True, padding=(0, 1))
+        table.add_column(width=1)
+        table.add_column(no_wrap=True, overflow="ellipsis")
+        table.add_column(ratio=1, no_wrap=True, overflow="ellipsis", justify="right")
+        for index, (_key, label, note) in enumerate(self._options):
+            selected = index == self._cursor
+            table.add_row(
+                Text("▌" if selected else " ", style=p.BLUE),
+                label,
+                Text(note, style=p.MUTED if selected else p.FAINT),
+                style=Style(bgcolor=p.CURSOR) if selected else None,
+            )
+        self.query_one("#choices", Static).update(table)
+
+    def repaint(self) -> None:
+        self._paint()
+
+    def action_move(self, delta: int) -> None:
+        self._cursor = (self._cursor + delta) % len(self._options)
+        self._paint()
+
+    def pick(self, index: int) -> None:
+        if 0 <= index < len(self._options):
+            self.dismiss(self._options[index][0])
+
+    def action_choose(self) -> None:
+        self.dismiss(self._options[self._cursor][0])
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 HELP = [
     (
         "Navigate",
@@ -163,7 +246,7 @@ HELP = [
             ("↑ ↓  j k", "move"),
             ("g  G", "first / last"),
             ("tab", "next view (shift+tab: back)"),
-            ("1 2 3", "local / remote / cleanup"),
+            ("1 2 3 4", "local / remote / cleanup / graph"),
             ("/", "filter (esc clears)"),
             ("s", "sort: recent / name"),
             ("i", "toggle detail pane"),
@@ -179,6 +262,24 @@ HELP = [
             ("d", "delete (or all marked)"),
             ("u", "undo last delete"),
             ("y", "copy name"),
+        ],
+    ),
+    (
+        "Graph",
+        [
+            ("4", "open the commit graph"),
+            ("click", "select a commit"),
+            ("enter", "go to it (double-click too)"),
+            ("-", "come back where you were"),
+            ("n", "new branch from this commit"),
+            ("c", "cherry-pick onto your branch"),
+            ("h", "jump to where you are"),
+            ("[  ]", "previous / next branch tip"),
+            ("s", "show: all / local / current"),
+            ("y", "copy the commit id"),
+            ("z", "3D graph on / off"),
+            ("← →", "3D: turn it by hand"),
+            ("space", "3D: pause / resume the spin"),
         ],
     ),
     (
@@ -232,7 +333,7 @@ class HelpScreen(ModalScreen[None]):
         columns = Table.grid(expand=True, padding=(0, 3))
         columns.add_column(ratio=1)
         columns.add_column(ratio=1)
-        halves = [HELP[:2], HELP[2:]]
+        halves = [HELP[:3], HELP[3:]]
         cells = []
         for half in halves:
             parts: list[RenderableType] = []

@@ -39,14 +39,10 @@ class _Builder:
             creationflags=flags,
         )
 
-    def commit(self, path: str, message: str, who: str, ago: int) -> None:
-        file = self.root / path
-        file.parent.mkdir(parents=True, exist_ok=True)
-        with file.open("a", encoding="utf-8") as handle:
-            handle.write(f"{message}\n")
+    def _identity(self, who: str, ago: int) -> dict[str, str]:
         name, email = AUTHORS[who]
         stamp = f"{self.now - ago} +0000"
-        env = {
+        return {
             "GIT_AUTHOR_NAME": name,
             "GIT_AUTHOR_EMAIL": email,
             "GIT_COMMITTER_NAME": name,
@@ -54,8 +50,18 @@ class _Builder:
             "GIT_AUTHOR_DATE": stamp,
             "GIT_COMMITTER_DATE": stamp,
         }
+
+    def commit(self, path: str, message: str, who: str, ago: int) -> None:
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        with file.open("a", encoding="utf-8") as handle:
+            handle.write(f"{message}\n")
         self.git("add", "--all")
-        self.git("commit", "--quiet", "-m", message, env=env)
+        self.git("commit", "--quiet", "-m", message, env=self._identity(who, ago))
+
+    def merge(self, branch: str, message: str, who: str, ago: int) -> None:
+        """Merge with a merge commit, so the graph shows the two lines joining."""
+        self.git("merge", "--quiet", "--no-ff", "-m", message, branch, env=self._identity(who, ago))
 
 
 def build_demo_repo() -> Path:
@@ -80,6 +86,7 @@ def build_demo_repo() -> Path:
     b.git("switch", "--quiet", "-c", "release/1.2")
     b.commit("CHANGELOG.md", "Prepare 1.2 release notes", "sana", 45 * DAY)
     b.git("push", "--quiet", "-u", "origin", "release/1.2")
+    b.git("tag", "v1.2")
 
     # merged into main, remote branch already deleted -> "gone" + merged
     b.git("switch", "--quiet", "-c", "fix/typo-readme", "main")
@@ -89,6 +96,15 @@ def build_demo_repo() -> Path:
     b.git("merge", "--quiet", "--ff-only", "fix/typo-readme")
     b.git("push", "--quiet", "origin", "main")
     b.git("push", "--quiet", "origin", "--delete", "fix/typo-readme")
+
+    # a finished feature: merged with a merge commit, its branch already tidied away
+    b.git("switch", "--quiet", "-c", "feature/wishlist", "main~1")
+    b.commit("src/wishlist.py", "Add wishlist model", "sana", 29 * DAY)
+    b.commit("src/wishlist.py", "Add wishlist endpoints", "sana", 27 * DAY)
+    b.git("switch", "--quiet", "main")
+    b.merge("feature/wishlist", "Merge feature/wishlist: saved items", "leo", 25 * DAY)
+    b.git("push", "--quiet", "origin", "main")
+    b.git("branch", "--quiet", "-D", "feature/wishlist")
 
     # merged, never pushed
     b.git("switch", "--quiet", "-c", "chore/bump-deps", "main")

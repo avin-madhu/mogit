@@ -19,6 +19,8 @@ _NETWORK_TIMEOUT = 180
 _LOCAL_TIMEOUT = 60
 
 _BASE_CANDIDATES = ("main", "master", "develop", "trunk")
+GRAPH_SCOPES = ("all", "local", "current")  # which branches the commit graph follows
+GRAPH_LIMIT = 2000  # newest commits drawn in the graph
 
 
 class GitError(Exception):
@@ -97,6 +99,44 @@ class Detail:
     files: int | None = None
     insertions: int = 0
     deletions: int = 0
+
+
+@dataclass
+class GraphCommit:
+    """One commit as the graph needs it: identity, parents and the refs sitting on it."""
+
+    sha: str
+    short: str
+    parents: tuple[str, ...]
+    subject: str
+    author: str
+    timestamp: int
+    refs: tuple[str, ...] = ()  # full names: refs/heads/x, refs/remotes/origin/x, refs/tags/v1
+    head: bool = False  # HEAD is here
+    head_ref: str = ""  # the checked-out branch's full ref, "" when HEAD is detached
+
+
+@dataclass
+class FileChange:
+    status: str  # A, M, D, R, C or T
+    path: str
+    insertions: int | None = None  # None for binary files
+    deletions: int | None = None
+
+
+@dataclass
+class CommitDetail:
+    email: str = ""
+    committer: str = ""
+    committed: int = 0
+    authored: int = 0
+    body: str = ""
+    contained: list[str] = field(default_factory=list)  # branches that include this commit
+    files: list[FileChange] = field(default_factory=list)
+    insertions: int = 0
+    deletions: int = 0
+    ahead: int | None = None  # commits leading here that the checkout does not have
+    behind: int | None = None  # commits in the checkout that are not in this one
 
 
 @dataclass
@@ -404,6 +444,88 @@ class Repo:
                 detail.deletions = int(match.group(1))
         return detail
 
+    def graph(self, scope: str = "all", limit: int = GRAPH_LIMIT) -> list[GraphCommit]:
+        """The newest ``limit`` commits, children before parents, branch by branch."""
+        tips = {
+            "all": ("--branches", "--remotes", "HEAD"),
+            "local": ("--branches", "HEAD"),
+            "current": ("HEAD",),
+        }.get(scope, ("HEAD",))
+        out = self.git(
+            "log", f"-n{limit}", "--topo-order", "--decorate=full",
+            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ct%x1f%D%x1f%s", *tips, "--",
+            check=False,  # a repository with no commits yet has nothing to show
+        )
+        commits: list[GraphCommit] = []
+        for line in out.splitlines():
+            parts = line.split(SEP, 6)
+            if len(parts) != 7:
+                continue
+            sha, short, parents, author, when, decoration, subject = parts
+            commit = GraphCommit(sha, short, tuple(parents.split()), subject, author, int(when or 0))
+            refs: list[str] = []
+            for name in decoration.split(", "):
+                if name == "HEAD":
+                    commit.head = True
+                elif name.startswith("HEAD -> "):
+                    commit.head = True
+                    commit.head_ref = name[8:]
+                    refs.append(commit.head_ref)
+                elif name.startswith("tag: "):
+                    refs.append(name[5:])
+                elif name.startswith(("refs/heads/", "refs/remotes/")) and not name.endswith("/HEAD"):
+                    refs.append(name)
+            commit.refs = tuple(refs)
+            commits.append(commit)
+        return commits
+
+    def commit_detail(self, sha: str, parents: tuple[str, ...]) -> CommitDetail:
+        """Everything the commit pane shows that the graph does not already hold."""
+        detail = CommitDetail()
+        if parents:  # a merge is compared with its first parent: what it brought in
+            diff_args = ("diff-tree", "-r", "-M", "--raw", "--numstat", parents[0], sha)
+        else:
+            diff_args = ("diff-tree", "-r", "-M", "--raw", "--numstat", "--root", "--no-commit-id", sha)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            show = pool.submit(
+                self.git, "show", "-s", "--format=%ae%x1f%cn%x1f%ct%x1f%at%x1f%b", sha, "--",
+                check=False,
+            )
+            contains = pool.submit(
+                self.git, "for-each-ref", "--contains", sha, "--format=%(refname)",
+                "refs/heads", "refs/remotes",
+                check=False,
+            )
+            diff = pool.submit(self.git, *diff_args, check=False)
+            apart = pool.submit(
+                self.git, "rev-list", "--left-right", "--count", f"HEAD...{sha}", "--", check=False
+            )
+            parts = show.result().split(SEP, 4)
+            refs = contains.result().split()
+            changes = diff.result()
+            counts = apart.result().split()
+        if len(parts) == 5:
+            detail.email, detail.committer = parts[0], parts[1]
+            detail.committed, detail.authored = int(parts[2] or 0), int(parts[3] or 0)
+            detail.body = parts[4].strip()
+        detail.contained = [_shorten(ref) for ref in refs if not ref.endswith("/HEAD")]
+        if len(counts) == 2 and counts[0].isdigit() and counts[1].isdigit():
+            detail.behind, detail.ahead = int(counts[0]), int(counts[1])
+        stats: list[tuple[int | None, int | None]] = []
+        for line in changes.splitlines():
+            if line.startswith(":"):
+                meta, _, paths = line.partition("\t")
+                status = meta.split()[-1][:1]
+                detail.files.append(FileChange(status, paths.split("\t")[-1]))
+            elif line[:1].isdigit() or line.startswith("-\t"):
+                added, removed = line.split("\t", 2)[:2]
+                stats.append((int(added), int(removed)) if added.isdigit() and removed.isdigit() else (None, None))
+        for change, (added, removed) in zip(detail.files, stats):  # both lists are in the same order
+            change.insertions, change.deletions = added, removed
+            detail.insertions += added or 0
+            detail.deletions += removed or 0
+        return detail
+
     def valid_branch_name(self, name: str) -> bool:
         if not name or name.startswith("-"):
             return False
@@ -424,8 +546,17 @@ class Repo:
         return f"Checked out {local}, tracking {remote_branch}"
 
     def switch_previous(self) -> str:
-        self.git("switch", "-")
-        return "Switched to previous branch"
+        self.git("checkout", "-")  # unlike "switch -", this also returns to a detached commit
+        return "Back where you were"
+
+    def checkout_commit(self, sha: str) -> str:
+        """Move the working tree to a commit, on no branch (detached HEAD). No branch moves."""
+        self.git("switch", "--detach", sha)
+        return f"Now at {sha[:7]}"
+
+    def cherry_pick(self, sha: str) -> str:
+        self.git("cherry-pick", sha)
+        return f"Cherry-picked {sha[:7]}"
 
     def stash_and_switch(self, switch) -> str:
         self.git("stash", "push", "--include-untracked", "-m", "mogit: auto-stash before switch")
@@ -436,9 +567,9 @@ class Repo:
             raise
         return f"{message} · your changes are stashed (git stash pop brings them back)"
 
-    def create(self, name: str, start: str) -> str:
+    def create(self, name: str, start: str, label: str = "") -> str:
         self.git("switch", "--create", name, "--no-track", start)
-        return f"Created {name} from {start}"
+        return f"Created {name} from {label or start}"
 
     def rename(self, old: str, new: str) -> str:
         self.git("branch", "--move", old, new)

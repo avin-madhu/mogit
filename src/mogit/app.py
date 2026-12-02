@@ -15,18 +15,22 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Footer, Input, Label, Static
 
-from . import art, config
+from . import art, config, graph
 from . import palette as p
 from .art import ArtTile
-from .git import Branch, Detail, GitError, Repo, RepoState
-from .render import detail_view, empty_detail, fuzzy, topbar
-from .screens import ConfirmScreen, HelpScreen, PromptScreen, ThemeScreen
-from .widgets import BranchList, FilterInput
+from .git import GRAPH_LIMIT, GRAPH_SCOPES, Branch, CommitDetail, Detail, GitError, GraphCommit, Repo, RepoState
+from .graph import GraphRow, RefLabel
+from .orbit import OrbitView
+from .render import commit_view, detail_view, empty_detail, fuzzy, ref_pill, topbar
+from .screens import ChoiceScreen, ConfirmScreen, HelpScreen, PromptScreen, ThemeScreen
+from .widgets import BranchList, CursorList, FilterInput, GraphList
 
 _FOLLOW_HEAD = "\0head"
 _NARROW = 96  # below this width the side column is hidden
 _SHORT = 24  # below this height the art tile is hidden
-VIEWS = ("local", "remote", "cleanup")
+VIEWS = ("local", "remote", "cleanup", "graph")
+_SCOPE_LABELS = {"all": "all branches", "local": "local branches", "current": "current branch only"}
+_JUST_COMMIT = "\0commit"  # the "no branch, just this commit" row of the go-to chooser
 ART_MODES = ("tile", "big", "off")  # v cycles through these
 
 
@@ -144,6 +148,18 @@ MainScreen {
     width: 1fr;
     background: $panel;
 }
+#commits, #orbit, MainScreen.-graph #branches {
+    display: none;
+}
+MainScreen.-graph #commits {
+    display: block;
+}
+MainScreen.-graph.-three #commits {
+    display: none;
+}
+MainScreen.-graph.-three #orbit {
+    display: block;
+}
 MainScreen.-narrow #side, MainScreen.-no-detail #side {
     display: none;
 }
@@ -178,6 +194,9 @@ class MainScreen(Screen[None]):
         Binding("1", "view('local')", show=False),
         Binding("2", "view('remote')", show=False),
         Binding("3", "view('cleanup')", show=False),
+        Binding("4", "view('graph')", show=False),
+        Binding("c", "cherry_pick", show=False),
+        Binding("z", "three", show=False),
         Binding("r", "rename", show=False),
         Binding("minus", "previous", show=False),
         Binding("x", "mark_stale", show=False),
@@ -197,9 +216,25 @@ class MainScreen(Screen[None]):
         Binding("escape", "escape", show=False),
     ]
 
-    def __init__(self, repo: Repo, *, art_mode: str = "tile", shape: str = art.DEFAULT_SHAPE) -> None:
+    def __init__(
+        self,
+        repo: Repo,
+        *,
+        art_mode: str = "tile",
+        shape: str = art.DEFAULT_SHAPE,
+        scope: str = "all",
+        three: bool = False,
+    ) -> None:
         super().__init__()
         self.repo = repo
+        self.three = three  # draw the Graph tab in 3D
+        self.scope = scope if scope in GRAPH_SCOPES else "all"  # which branches the graph follows
+        self.graph_rows: list[GraphRow] = []
+        self._known: dict[str, GraphCommit] = {}
+        self._graph_sig: tuple | None = None  # the refs the loaded graph was drawn from
+        self._graph_wanted: tuple | None = None  # the refs a load in flight will show
+        self._pending_commit: str | None = _FOLLOW_HEAD  # where the graph cursor goes next
+        self._commit_cache: dict[str, CommitDetail] = {}
         self.art_mode = art_mode if art_mode in ART_MODES else "tile"
         self._shape = shape
         self.state: RepoState | None = None
@@ -224,6 +259,8 @@ class MainScreen(Screen[None]):
                     yield Label("/")
                     yield FilterInput(placeholder="type to filter", id="filter", compact=True)
                 yield BranchList(id="branches")
+                yield GraphList(id="commits")
+                yield OrbitView(id="orbit")
             with Vertical(id="side"):
                 with VerticalScroll(id="right", can_focus=False):
                     yield Static(id="detail")
@@ -232,8 +269,13 @@ class MainScreen(Screen[None]):
 
     def on_mount(self) -> None:
         self.blist = self.query_one(BranchList)
+        self.glist = self.query_one(GraphList)
+        self.orbit = self.query_one(OrbitView)
+        self.orbit.source = self.glist  # the 3D view draws the flat graph's rows and moves its cursor
+        self.set_class(self.three, "-three")
         self.tile = self.query_one(ArtTile)
         self.query_one("#right").border_title = "Details"
+        self.query_one("#detail", Static).auto_links = False  # buttons keep the colours mogit gives them
         self.blist.focus()
         self._update_chrome()
         self._update_art()
@@ -260,6 +302,7 @@ class MainScreen(Screen[None]):
             or (mode == "tile" and self.has_class("-short"))
         )
         self.tile.playing = not hidden and self.app.app_focus
+        self.orbit.playing = self.view == "graph" and self.three and self.app.app_focus
         self.tile.border_title = art.label(self.tile.shape_name)
         self.tile.border_subtitle = "V next · v " + ("hide" if mode == "big" else "larger")
 
@@ -268,8 +311,29 @@ class MainScreen(Screen[None]):
         self._update_chrome()
         self._update_topbar()
         self.blist.refresh()
+        self.glist.refresh()
+        self.orbit.retheme()
         self.tile.retheme()
-        self._show_detail(self.blist.current)
+        if self.view == "graph":
+            self._show_commit(self.glist.current)
+        else:
+            self._show_detail(self.blist.current)
+
+    @property
+    def lst(self) -> CursorList:
+        """The list on screen: commits in the Graph tab, branches everywhere else."""
+        return self.glist if self.view == "graph" else self.blist
+
+    def focus_list(self) -> None:
+        if self.view == "graph" and self.three:
+            self.orbit.focus()
+        else:
+            self.lst.focus()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "mark" and self.view == "graph":
+            return False  # nothing to mark in the graph: keep it out of the footer
+        return True
 
     def _tick(self) -> None:
         if self.busy:
@@ -315,6 +379,10 @@ class MainScreen(Screen[None]):
         state = self.state
         if state is None:
             return
+        if self.view == "graph":
+            self._show_graph()
+            self._ensure_graph()
+            return
         remote = self.view == "remote"
         cleanup = self.view == "cleanup"
         rows = state.remote if remote else state.cleanup if cleanup else state.local
@@ -353,14 +421,26 @@ class MainScreen(Screen[None]):
         left = self.query_one("#left")
         state = self.state
         counts = {
-            "local": len(state.local) if state else 0,
-            "remote": len(state.remote) if state else 0,
-            "cleanup": len(state.cleanup) if state else 0,
+            "local": f" {len(state.local)}" if state else " 0",
+            "remote": f" {len(state.remote)}" if state else " 0",
+            "cleanup": f" {len(state.cleanup)}" if state else " 0",
+            "graph": "",
         }
         on, off = f"bold {p.BLUE}", p.FAINT
         left.border_title = f" [{p.BORDER}]│[/] ".join(
-            f"[{on if view == self.view else off}]{view.capitalize()} {counts[view]}[/]" for view in VIEWS
+            f"[{on if view == self.view else off}]{view.capitalize()}{counts[view]}[/]" for view in VIEWS
         )
+        if self.view == "graph":
+            notes = [f"showing {_SCOPE_LABELS[self.scope]}"]
+            if self.three:
+                notes.insert(0, f"[{p.BLUE}]3D[/]")
+            if self._graph_sig is not None:
+                total = len(self.graph_rows)
+                notes.append(f"latest {total} commits" if total >= GRAPH_LIMIT else _plural(total, "commit"))
+            if self.filter_text:
+                notes.insert(0, f"{len(self.glist.rows)} shown")
+            left.border_subtitle = " · ".join(notes)
+            return
         notes = [f"sort: {self.sort}"]
         if self.view == "cleanup" and state:
             safe = sum(1 for b in self.blist.rows if b.merged)
@@ -393,7 +473,19 @@ class MainScreen(Screen[None]):
         return (branch.ref, branch.sha, base_sha)
 
     def on_branch_list_highlighted(self, event: BranchList.Highlighted) -> None:
-        self._show_detail(event.branch)
+        if self.view != "graph":
+            self._show_detail(event.branch)
+
+    def on_graph_list_highlighted(self, event: GraphList.Highlighted) -> None:
+        if self.view == "graph":
+            self._show_commit(event.row)
+            self.orbit.sync()
+
+    def on_graph_list_chosen(self, event: GraphList.Chosen) -> None:
+        self.action_switch()
+
+    def on_orbit_view_chosen(self, event: OrbitView.Chosen) -> None:
+        self.action_switch()
 
     def on_branch_list_chosen(self, event: BranchList.Chosen) -> None:
         self.action_switch()
@@ -433,6 +525,204 @@ class MainScreen(Screen[None]):
             self.query_one("#detail", Static).update(
                 detail_view(branch, self.state, detail, cleanup=self.view == "cleanup")
             )
+
+    # -------------------------------------------------------------- graph
+
+    def _graph_signature(self) -> tuple:
+        """Changes whenever a branch or HEAD moves, which is when the graph must be redrawn."""
+        state = self.state
+        assert state is not None
+        return (self.scope, state.head, state.head_sha, tuple((b.ref, b.sha) for b in state.branches))
+
+    def _ensure_graph(self) -> None:
+        """Load the history if what is on screen no longer matches the repository."""
+        if self.state is None:
+            return
+        signature = self._graph_signature()
+        if signature == self._graph_sig:
+            target = self._take_pending()
+            if target:
+                self.glist.jump_to(target)
+        elif signature != self._graph_wanted:
+            self._graph_wanted = signature
+            self._load_graph(signature, self.scope)
+
+    @work(thread=True, group="graph")
+    def _load_graph(self, signature: tuple, scope: str) -> None:
+        try:
+            rows = graph.layout(self.repo.graph(scope))
+        except GitError as error:
+            self._call(self.notify_error, str(error))
+            rows = []
+        self._call(self._graph_loaded, signature, rows)
+
+    def _graph_loaded(self, signature: tuple, rows: list[GraphRow]) -> None:
+        if signature != self._graph_wanted:
+            return  # a newer load is on its way
+        self._graph_wanted = None
+        self._graph_sig = signature
+        self.graph_rows = rows
+        self._known = {row.commit.sha: row.commit for row in rows}
+        self._commit_cache.clear()
+        if self.view == "graph":
+            self._show_graph(self._take_pending())
+            self._ensure_graph()  # in case something moved while this was loading
+
+    def _take_pending(self) -> str | None:
+        """The commit the cursor was asked to land on, once."""
+        target, self._pending_commit = self._pending_commit, None
+        if target == _FOLLOW_HEAD:
+            return next((row.commit.sha for row in self.graph_rows if row.commit.head), None)
+        return target
+
+    def _show_graph(self, keep: str | None = None) -> None:
+        rows = self.graph_rows
+        tokens = self.filter_text.lower().split()
+        if tokens:
+            rows = [row for row in rows if row.matches(tokens)]
+        if keep is None and self.glist.current is not None:
+            keep = self.glist.current.commit.sha
+        if self._graph_sig is None:
+            empty = "Loading history…"
+        elif tokens:
+            empty = f'No commits match "{self.filter_text}"'
+        else:
+            empty = "No commits yet"
+        self.glist.set_rows(rows, flat=bool(tokens), query=self.filter_text, keep=keep, empty_message=empty)
+        self.orbit.sync(snap=True)
+        self._update_chrome()
+
+    def _show_commit(self, row: GraphRow | None) -> None:
+        body = self.query_one("#detail", Static)
+        if self._detail_timer is not None:
+            self._detail_timer.stop()
+            self._detail_timer = None
+        if row is None or self.state is None:
+            body.update(empty_detail("" if self._graph_sig is None else "No commit selected"))
+            return
+        commit = row.commit
+        cached = self._commit_cache.get(commit.sha)
+        body.update(commit_view(row, self.state, cached, self._known))
+        self.query_one("#right").scroll_home(animate=False)
+        if cached is None:
+            signature = self._graph_sig
+            self._detail_timer = self.set_timer(
+                0.12, lambda: self._load_commit(commit.sha, commit.parents, signature)
+            )
+
+    @work(thread=True, exclusive=True, group="detail")
+    def _load_commit(self, sha: str, parents: tuple[str, ...], signature: tuple | None) -> None:
+        try:
+            detail = self.repo.commit_detail(sha, parents)
+        except GitError:
+            detail = CommitDetail()
+        self._call(self._commit_loaded, sha, detail, signature)
+
+    def _commit_loaded(self, sha: str, detail: CommitDetail, signature: tuple | None) -> None:
+        if signature != self._graph_sig:
+            return  # read before the graph changed: where it sits relative to HEAD may be stale
+        self._commit_cache[sha] = detail
+        row = self.glist.current
+        if self.view == "graph" and row is not None and self.state is not None and row.commit.sha == sha:
+            self.query_one("#detail", Static).update(commit_view(row, self.state, detail, self._known))
+
+    def _commit_row(self) -> GraphRow | None:
+        """Highlighted commit, or None after telling the user why not."""
+        if self.state is None:
+            return None
+        row = self.glist.current
+        if row is None:
+            self.notify("No commit selected", severity="warning")
+        return row
+
+    def _branches_at(self, row: GraphRow) -> list[Branch]:
+        assert self.state is not None
+        refs = set(row.commit.refs)
+        return [b for b in self.state.branches if b.ref in refs]
+
+    def _pick_local(self, verb: str, then: Callable[[Branch], None]) -> None:
+        """Run ``then`` on the local branch at the highlighted commit; ask which if there are several."""
+        row = self._commit_row()
+        if row is None:
+            return
+        local = [b for b in self._branches_at(row) if not b.is_remote]
+        if not local:
+            self.notify(
+                f"No local branch points at this commit · {verb.lower()} works on a branch's newest commit",
+                severity="warning",
+            )
+            return
+        if len(local) == 1:
+            then(local[0])
+            return
+        choices = [
+            (b.name, ref_pill(RefLabel("current" if b.is_current else "local", b.name)), "")
+            for b in local
+        ]
+
+        def answered(name: str | None) -> None:
+            if name:
+                then(next(b for b in local if b.name == name))
+
+        body = Text(f"{len(local)} branches point at {row.commit.short}", style=p.MUTED)
+        self.app.push_screen(ChoiceScreen(f"{verb} which branch?", body, choices, confirm=verb), answered)
+
+    def _goto_commit(self) -> None:
+        """Move the working tree to the highlighted commit, onto a branch if one sits there."""
+        row = self._commit_row()
+        if row is None or self.state is None:
+            return
+        state, commit = self.state, row.commit
+        here = self._branches_at(row)
+        have = {b.name for b in state.local}
+        options = [b for b in here if not b.is_remote and not b.is_current and not b.worktree]
+        for branch in here:  # remote branches that have no local branch yet
+            target = branch.tracked_by or branch.leaf
+            if branch.is_remote and target not in have:
+                have.add(target)
+                options.append(branch)
+        if not options:
+            if commit.head:
+                self.notify(f"Already on {state.head}" if state.head else "You are already on this commit")
+            else:
+                self._go_detached(row)
+            return
+        if len(options) == 1:
+            self._switch_branch(options[0], commit.sha)
+            return
+        choices = [
+            (
+                b.name,
+                ref_pill(RefLabel("remote" if b.is_remote else "local", b.name)),
+                "check out as a local branch" if b.is_remote else "switch to this branch",
+            )
+            for b in options
+        ]
+        if not commit.head:
+            label = Text(f" just commit {commit.short} ", style=p.TEXT)
+            choices.append((_JUST_COMMIT, label, "on no branch (detached)"))
+
+        def answered(key: str | None) -> None:
+            if key == _JUST_COMMIT:
+                self._go_detached(row)
+            elif key:
+                self._switch_branch(next(b for b in options if b.name == key), commit.sha)
+
+        body = Text(no_wrap=True, overflow="ellipsis")
+        body.append("More than one branch points at ", style=p.MUTED)
+        body.append(commit.short, style=p.BLUE)
+        self.app.push_screen(ChoiceScreen("Go to", body, choices, confirm="Go"), answered)
+
+    def _go_detached(self, row: GraphRow) -> None:
+        assert self.state is not None
+        commit, repo, back = row.commit, self.repo, self.state.head
+
+        def run() -> str:
+            message = repo.checkout_commit(commit.sha)
+            hint = f"- goes back to {back}" if back else "- goes back"
+            return f"{message} · {commit.subject}\nYou are on no branch now · {hint}"
+
+        self._checkout(_FOLLOW_HEAD, f"going to {commit.short}", run, commit=commit.sha)
 
     # --------------------------------------------------------- git runner
 
@@ -476,6 +766,7 @@ class MainScreen(Screen[None]):
     def _failed(self, error: GitError, on_error) -> None:
         self.busy = ""
         self._pending_focus = None
+        self._pending_commit = None
         if on_error is None or not on_error(error):
             self.notify_error(str(error))
         self._update_topbar()
@@ -503,9 +794,15 @@ class MainScreen(Screen[None]):
     # ------------------------------------------------------------ actions
 
     def action_switch(self) -> None:
-        branch = self._selected()
-        if branch is None or self.state is None:
+        if self.view == "graph":
+            self._goto_commit()
             return
+        branch = self._selected()
+        if branch is not None and self.state is not None:
+            self._switch_branch(branch)
+
+    def _switch_branch(self, branch: Branch, commit: str | None = None) -> None:
+        assert self.state is not None
         if branch.is_current:
             self.notify(f"Already on {branch.name}")
             return
@@ -524,15 +821,25 @@ class MainScreen(Screen[None]):
             target = branch.name
             switch = lambda: repo.switch(target)
 
-        self._checkout(target, f"switching to {target}", switch)
+        self._checkout(target, f"switching to {target}", switch, commit=commit)
 
-    def _checkout(self, target: str, label: str, fn: Callable[[], str]) -> None:
-        """Run something that moves HEAD; offer to stash if local changes block it."""
+    def _checkout(
+        self, target: str, label: str, fn: Callable[[], str], *, commit: str | None = None
+    ) -> None:
+        """Run something that moves HEAD; offer to stash if local changes block it.
+
+        ``target`` is the branch to highlight afterwards; in the graph the
+        cursor goes to ``commit`` instead (or to wherever HEAD ends up).
+        """
         repo = self.repo
 
         def go(run: Callable[[], str], on_error) -> None:
             self._pending_focus = target
-            if self._start(label, run, on_error=on_error) and self.view != "local":
+            if self.view == "graph":  # stay in the graph and follow HEAD there
+                self._pending_commit = commit or _FOLLOW_HEAD
+                if not self._start(label, run, on_error=on_error):
+                    self._pending_commit = None
+            elif self._start(label, run, on_error=on_error) and self.view != "local":
                 self.view = "local"  # the branch you land on is listed there
                 self.blist.set_marks(set())
 
@@ -562,13 +869,20 @@ class MainScreen(Screen[None]):
         go(fn, blocked)
 
     def action_previous(self) -> None:
-        self._checkout(_FOLLOW_HEAD, "switching to previous branch", self.repo.switch_previous)
+        self._checkout(_FOLLOW_HEAD, "going back", self.repo.switch_previous)
 
     def action_new(self) -> None:
-        branch = self._selected()
-        if branch is None or self.state is None:
-            return
-        state, repo, start = self.state, self.repo, branch.name
+        if self.view == "graph":
+            row = self._commit_row()
+            if row is None or self.state is None:
+                return
+            start, shown, commit = row.commit.sha, row.commit.short, row.commit.sha
+        else:
+            branch = self._selected()
+            if branch is None or self.state is None:
+                return
+            start, shown, commit = branch.name, branch.name, None
+        state, repo = self.state, self.repo
 
         def validate(name: str) -> str | None:
             if not name:
@@ -582,11 +896,13 @@ class MainScreen(Screen[None]):
         def answered(name: str | None) -> None:
             if not name:
                 return
-            self._checkout(name, f"creating {name}", lambda: repo.create(name, start))
+            self._checkout(
+                name, f"creating {name}", lambda: repo.create(name, start, shown), commit=commit
+            )
 
         body = Text.assemble(
             ("Create a branch from ", p.MUTED),
-            (start, Style(color=p.TEXT, bold=True)),
+            (shown, Style(color=p.TEXT, bold=True)),
             (" and switch to it", p.MUTED),
         )
         self.app.push_screen(
@@ -595,8 +911,15 @@ class MainScreen(Screen[None]):
         )
 
     def action_rename(self) -> None:
+        if self.view == "graph":
+            self._pick_local("Rename", self._rename)
+            return
         branch = self._selected(local_only="Rename")
-        if branch is None or self.state is None:
+        if branch is not None:
+            self._rename(branch)
+
+    def _rename(self, branch: Branch) -> None:
+        if self.state is None:
             return
         state, repo, old = self.state, self.repo, branch.name
 
@@ -628,12 +951,19 @@ class MainScreen(Screen[None]):
         if self.view == "remote":
             self._delete_remote()
             return
+        if self.view == "graph":
+            self._pick_local("Delete", lambda branch: self._confirm_delete([branch]))
+            return
         marked = [b for b in self.blist.rows if b.name in self.blist.marked]
         if not marked:
             branch = self._selected()
             if branch is None:
                 return
             marked = [branch]
+        self._confirm_delete(marked)
+
+    def _confirm_delete(self, marked: list[Branch]) -> None:
+        assert self.state is not None
         skipped = [b for b in marked if b.is_current or b.worktree]
         targets = [b for b in marked if b not in skipped]
         if not targets:
@@ -736,6 +1066,8 @@ class MainScreen(Screen[None]):
             self._undo.append(batch)
 
     def action_mark(self) -> None:
+        if self.view == "graph":
+            return
         branch = self._selected(local_only="Marking")
         if branch is None:
             return
@@ -749,7 +1081,7 @@ class MainScreen(Screen[None]):
     def action_mark_stale(self) -> None:
         if self.state is None:
             return
-        if self.view == "remote":
+        if self.view in ("remote", "graph"):
             self.notify("Clean-up works on local branches · 3 opens the Cleanup tab", severity="warning")
             return
         stale = {b.name for b in self.blist.rows if b.stale and not b.worktree}
@@ -786,7 +1118,7 @@ class MainScreen(Screen[None]):
             bar.remove_class("-on")
             self.query_one(FilterInput).value = ""
             self.filter_text = ""
-            self.blist.focus()
+            self.focus_list()
             self._rebuild()
         elif self.blist.marked:
             self.blist.set_marks(set())
@@ -805,7 +1137,7 @@ class MainScreen(Screen[None]):
         if event.input.id == "filter":
             if not self.filter_text:
                 self.query_one("#filterbar").remove_class("-on")
-            self.blist.focus()
+            self.focus_list()
 
     def action_cycle_view(self, step: int) -> None:
         self.action_view(VIEWS[(VIEWS.index(self.view) + step) % len(VIEWS)])
@@ -814,13 +1146,47 @@ class MainScreen(Screen[None]):
         if view == self.view or view not in VIEWS:
             return
         self.view = view
+        self.set_class(view == "graph", "-graph")
+        self.query_one("#right").border_title = "Commit" if view == "graph" else "Details"
         self.blist.set_marks(set())
-        self.blist.cursor = 0
+        if view != "graph":
+            self.blist.cursor = 0
+        if not isinstance(self.focused, Input):  # typing in the filter box carries on
+            self.focus_list()
+        self.refresh_bindings()
+        self._update_art()
         self._rebuild(keep="")
 
     def action_sort(self) -> None:
+        if self.view == "graph":  # in the graph, s chooses which branches are drawn
+            self.scope = GRAPH_SCOPES[(GRAPH_SCOPES.index(self.scope) + 1) % len(GRAPH_SCOPES)]
+            config.save(graph=self.scope)
+            self._ensure_graph()
+            self._update_chrome()
+            return
         self.sort = "name" if self.sort == "recent" else "recent"
         self._rebuild()
+
+    def action_three(self) -> None:
+        """Flip the Graph tab between the flat graph and the 3D one (opening the tab if needed)."""
+        if self.view != "graph":
+            self.three = True
+            self.set_class(True, "-three")
+            self.action_view("graph")
+        else:
+            self.three = not self.three
+            self.set_class(self.three, "-three")
+            if not isinstance(self.focused, Input):
+                self.focus_list()
+            self._update_art()
+            self._update_chrome()
+            self.orbit.sync(snap=True)
+        config.save(graph_view="3d" if self.three else "flat")
+
+    def action_jump(self, sha: str) -> None:
+        """Move the graph cursor to a commit (the parent links in the commit tile)."""
+        if self.view == "graph" and not self.glist.jump_to(sha):
+            self.notify("That commit is not in the list right now", severity="warning")
 
     def action_toggle_detail(self) -> None:
         self.toggle_class("-no-detail")
@@ -861,10 +1227,17 @@ class MainScreen(Screen[None]):
 
     def action_reload(self) -> None:
         self._detail_cache.clear()
+        self._graph_sig = self._graph_wanted = None  # tags and rewritten history: read it all again
         self.refresh_state(True)
         self.notify("Refreshed")
 
     def action_copy(self) -> None:
+        if self.view == "graph":
+            row = self._commit_row()
+            if row is not None:
+                self.app.copy_to_clipboard(row.commit.sha)
+                self.notify(f"Copied {row.commit.sha}", markup=False)
+            return
         branch = self._selected()
         if branch is not None:
             self.app.copy_to_clipboard(branch.name)
@@ -873,15 +1246,27 @@ class MainScreen(Screen[None]):
     def action_fetch(self) -> None:
         self._start("fetching", self.repo.fetch, fresh=True)
 
+    def _own_branch(self, verb: str) -> Branch | None:
+        """The branch pull and push act on: the highlighted one, or in the graph the one you are on."""
+        if self.view != "graph":
+            return self._selected(local_only=verb)
+        if self.state is None:
+            return None
+        current = next((b for b in self.state.local if b.is_current), None)
+        if current is None:
+            self.notify(f"{verb} needs a branch · you are on no branch right now", severity="warning")
+        return current
+
     def action_pull(self) -> None:
-        branch = self._selected(local_only="Pull")
+        branch = self._own_branch("Pull")
         if branch is None:
             return
         if not branch.upstream or branch.upstream_gone:
             self.notify(f"{branch.name} has no upstream to pull from", severity="warning")
             return
         if branch.is_current:
-            self._start(f"pulling {branch.name}", self.repo.pull)
+            if self._start(f"pulling {branch.name}", self.repo.pull) and self.view == "graph":
+                self._pending_commit = _FOLLOW_HEAD  # follow the branch to the commits that arrive
         elif branch.worktree:
             self.notify_error(f"{branch.name} is checked out in another worktree")
         else:
@@ -889,7 +1274,7 @@ class MainScreen(Screen[None]):
             self._start(f"updating {branch.name}", lambda: repo.fast_forward(branch))
 
     def action_push(self) -> None:
-        branch = self._selected(local_only="Push")
+        branch = self._own_branch("Push")
         if branch is None or self.state is None:
             return
         remotes = self.state.remotes
@@ -900,43 +1285,94 @@ class MainScreen(Screen[None]):
         repo = self.repo
         self._start(f"pushing {branch.name}", lambda: repo.push(branch, remote))
 
-    def _confirm_integrate(self, verb: str, run: Callable[[Branch], str], title: str, line: Text) -> None:
+    def _other(self, purpose: str) -> tuple[str, str] | None:
+        """(ref, label) of the highlighted branch or commit, for merge and rebase."""
+        if self.view == "graph":
+            row = self._commit_row()
+            if row is None or self.state is None:
+                return None
+            if row.commit.head:
+                self.notify(f"Pick a different commit to {purpose}", severity="warning")
+                return None
+            here = sorted(self._branches_at(row), key=lambda b: b.is_remote)
+            if here:
+                return here[0].name, here[0].name
+            return row.commit.sha, row.commit.short
         branch = self._selected()
-        if branch is None:
-            return
+        if branch is None or self.state is None:
+            return None
+        if branch.is_current:
+            self.notify(f"Pick a different branch to {purpose}", severity="warning")
+            return None
+        return branch.name, branch.name
 
+    def _confirm_integrate(self, label: str, run: Callable[[], str], title: str, line: Text) -> None:
         def answered(ok: bool | None) -> None:
             if ok:
-                self._start(f"{verb} {branch.name}", lambda: run(branch))
+                if self.view == "graph":
+                    self._pending_commit = _FOLLOW_HEAD  # follow your branch to its new tip
+                if not self._start(label, run):
+                    self._pending_commit = None
 
         self.app.push_screen(ConfirmScreen(title, line, confirm=title.split()[0]), answered)
 
     def action_merge(self) -> None:
-        branch = self._selected()
-        if branch is None or self.state is None:
+        other = self._other("merge in")
+        if other is None:
             return
-        if branch.is_current:
-            self.notify("Pick a different branch to merge in", severity="warning")
-            return
+        ref, label = other
+        repo = self.repo
+
+        def run() -> str:
+            repo.merge(ref)
+            return f"Merged {label}"
+
         strong = Style(color=p.TEXT, bold=True)
         line = Text.assemble(
-            ("Merge ", p.MUTED), (branch.name, strong), (" into ", p.MUTED), (self._head_label(), strong)
+            ("Merge ", p.MUTED), (label, strong), (" into ", p.MUTED), (self._head_label(), strong)
         )
-        self._confirm_integrate("merging", lambda b: self.repo.merge(b.name), "Merge branch", line)
+        self._confirm_integrate(f"merging {label}", run, "Merge branch", line)
 
     def action_rebase(self) -> None:
-        branch = self._selected()
-        if branch is None or self.state is None:
+        other = self._other("rebase onto")
+        if other is None:
             return
-        if branch.is_current:
-            self.notify("Pick a different branch to rebase onto", severity="warning")
+        ref, label = other
+        repo = self.repo
+
+        def run() -> str:
+            repo.rebase(ref)
+            return f"Rebased onto {label}"
+
+        strong = Style(color=p.TEXT, bold=True)
+        line = Text.assemble(
+            ("Rebase ", p.MUTED), (self._head_label(), strong), (" onto ", p.MUTED), (label, strong),
+            ("\nThis rewrites the commits on your current branch.", p.YELLOW),
+        )
+        self._confirm_integrate(f"rebasing onto {label}", run, "Rebase branch", line)
+
+    def action_cherry_pick(self) -> None:
+        if self.view != "graph":
+            self.notify("Cherry-pick works on commits · 4 opens the Graph tab", severity="warning")
+            return
+        row = self._commit_row()
+        if row is None or self.state is None:
+            return
+        commit, repo = row.commit, self.repo
+        if row.on_head:
+            self.notify("That commit is already part of your current code")
+            return
+        if row.merge:
+            self.notify("That is a merge commit · m merges it instead", severity="warning")
             return
         strong = Style(color=p.TEXT, bold=True)
         line = Text.assemble(
-            ("Rebase ", p.MUTED), (self._head_label(), strong), (" onto ", p.MUTED), (branch.name, strong),
-            ("\nThis rewrites the commits on your current branch.", p.YELLOW),
+            ("Copy ", p.MUTED), (commit.short, p.BLUE), (f"  {commit.subject}", p.TEXT),
+            ("\nonto ", p.MUTED), (self._head_label(), strong), (" as a new commit", p.MUTED),
         )
-        self._confirm_integrate("rebasing onto", lambda b: self.repo.rebase(b.name), "Rebase branch", line)
+        self._confirm_integrate(
+            f"cherry-picking {commit.short}", lambda: repo.cherry_pick(commit.sha), "Cherry-pick commit", line
+        )
 
     def action_abort(self) -> None:
         if self.state is None:
@@ -975,12 +1411,16 @@ class MogitApp(App[None]):
             saved = "tile" if saved else "off"
         self._art_mode = art_mode if art_mode in ART_MODES else saved if saved in ART_MODES else "tile"
         self._shape = str(settings.get("shape", art.DEFAULT_SHAPE))
+        self._scope = str(settings.get("graph", "all"))
+        self._three = settings.get("graph_view") == "3d"
 
     def get_theme_variable_defaults(self) -> dict[str, str]:
         return dict(p.VARIABLE_DEFAULTS)
 
     def get_default_screen(self) -> Screen:
-        return MainScreen(self.repo, art_mode=self._art_mode, shape=self._shape)
+        return MainScreen(
+            self.repo, art_mode=self._art_mode, shape=self._shape, scope=self._scope, three=self._three
+        )
 
     def on_mount(self) -> None:
         for theme in p.THEMES:
