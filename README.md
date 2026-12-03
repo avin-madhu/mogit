@@ -11,8 +11,10 @@ A branch-first git TUI, built with [Textual](https://textual.textualize.io/).
   your base branch (`+4 -2`, or a `merged` pill when it is safe to delete).
 - **Fast branch actions.** Switch, create, rename, delete, fetch, pull, push, merge and
   rebase are one key each. Undo brings deleted branches back.
-- **Nine tabs.** Local, Remote, Cleanup, Graph, Stash, Tags, Worktrees, Reflog and Run,
-  one number key each.
+- **Stage and commit.** The Changes tab lists what is staged and what is not, with a
+  diff of each file. Stage or unstage with `space`, commit with `c` and a message.
+- **Ten tabs.** Changes, Local, Remote, Cleanup, Graph, Stash, Tags, Worktrees, Reflog and
+  Run, one number key each.
 - **Commit graph.** Every branch and commit drawn as coloured lanes, with a details tile
   for the highlighted commit. Double-click a commit (or press `enter`) and your files
   move to that version; `-` brings you back.
@@ -83,7 +85,9 @@ On a network that inspects TLS traffic, set `UV_NATIVE_TLS=1` before uv commands
 | --- | --- |
 | `↑` `↓` / `j` `k`, `g` `G` | Move, first / last |
 | `tab` / `shift+tab` | Next / previous view |
+| `0` | Changes: stage files and commit |
 | `1` … `9` | Local / Remote / Cleanup / Graph / Stash / Tags / Worktrees / Reflog / Run |
+| `c` | Commit (in the Graph: cherry-pick the commit) |
 | `/` | Filter (fuzzy; `esc` clears) |
 | `enter` | Switch to the branch (remote branches get a tracking local branch) |
 | `-` | Go back to where you were before |
@@ -98,7 +102,6 @@ On a network that inspects TLS traffic, set `UV_NATIVE_TLS=1` before uv commands
 | `p` | Pull the current branch, or fast-forward another without switching |
 | `P` | Push (sets upstream on the first push) |
 | `m` / `b` | Merge highlighted into current / rebase current onto highlighted |
-| `c` | Graph: cherry-pick the commit onto the current branch |
 | `h`, `[` `]` | Graph: jump to where you are, previous / next branch tip |
 | `z` | Graph: 3D view on or off (`←` `→` turn, `space` pauses) |
 | `o` / `O` | Diff of the highlighted branch, commit, stash or tag / your uncommitted changes |
@@ -151,6 +154,21 @@ Press `z` for the same graph in 3D: a turning tower where the first lane is the 
 and every branch winds around it as a helix. It is only a different view, so every key,
 click and the commit tile work the same. `←` `→` turn it, `space` pauses it, `z` goes
 back to the flat graph.
+
+## Staging and committing
+
+![The Changes tab](docs/changes.svg)
+
+Press `0` (or click the change counts in the top bar) for the Changes tab. Files are
+grouped under **Staged**, which goes into the next commit, and **Not staged**; the side
+pane shows the highlighted file's diff. `space` stages or unstages a file, `enter` on a
+group heading stages or unstages the whole group, `a` does everything at once, and `d`
+discards a file's changes. The list follows edits you make in your editor.
+
+`c` opens the commit dialog from any tab except the Graph: a summary line, an optional
+description, and the files that go in. If nothing is staged it offers to commit every
+change. Closing the dialog keeps what you wrote for next time.
+[More in the guide.](docs/guide.md#staging-and-committing)
 
 ## Run and watch
 

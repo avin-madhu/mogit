@@ -27,6 +27,7 @@ from .git import GRAPH_LIMIT, GRAPH_SCOPES, Branch, CommitDetail, Detail, GitErr
 from .graph import GraphRow, RefLabel
 from .insights import StatsScreen
 from .orbit import OrbitView
+from .changes import ChangesPage, CommitPlan, CommitScreen, change_counts
 from .pages import Page, ReflogPage, StashPage, TagPage, TagScreen, WorktreePage
 from .rebase import RebaseScreen
 from .render import commit_view, detail_view, empty_detail, fuzzy, ref_pill, topbar
@@ -39,15 +40,15 @@ from .widgets import BranchList, CursorList, FilterInput, GraphList
 _FOLLOW_HEAD = "\0head"
 _NARROW = 96  # below this width the side column is hidden
 _SHORT = 24  # below this height the art tile is hidden
-VIEWS = ("local", "remote", "cleanup", "graph", "stash", "tags", "worktrees", "reflog", "run")
+VIEWS = ("changes", "local", "remote", "cleanup", "graph", "stash", "tags", "worktrees", "reflog", "run")
 BRANCH_VIEWS = ("local", "remote", "cleanup")
-PAGES = ("stash", "tags", "worktrees", "reflog")
+PAGES = ("changes", "stash", "tags", "worktrees", "reflog")
 _VIEW_LABELS = {
-    "local": "Local", "remote": "Remote", "cleanup": "Cleanup", "graph": "Graph", "stash": "Stash",
+    "changes": "Changes", "local": "Local", "remote": "Remote", "cleanup": "Cleanup", "graph": "Graph", "stash": "Stash",
     "tags": "Tags", "worktrees": "Worktrees", "reflog": "Reflog", "run": "Run",
 }
 _VIEW_TITLES = {
-    "local": "Local branches", "remote": "Remote branches", "cleanup": "Clean up", "graph": "Commit graph",
+    "changes": "Changes to commit", "local": "Local branches", "remote": "Remote branches", "cleanup": "Clean up", "graph": "Commit graph",
     "stash": "Stashed changes", "tags": "Tags", "worktrees": "Worktrees", "reflog": "Where HEAD has been",
     "run": "Run and watch",
 }
@@ -194,14 +195,14 @@ MainScreen {
     width: 1fr;
     background: $panel;
 }
-#commits, #orbit, #stash-page, #tags-page, #worktrees-page, #reflog-page, #run, MainScreen.-page #branches {
+#commits, #orbit, #changes-page, #stash-page, #tags-page, #worktrees-page, #reflog-page, #run, MainScreen.-page #branches {
     display: none;
 }
-MainScreen.-v-stash #stash-page, MainScreen.-v-tags #tags-page, MainScreen.-v-worktrees #worktrees-page,
+MainScreen.-v-changes #changes-page, MainScreen.-v-stash #stash-page, MainScreen.-v-tags #tags-page, MainScreen.-v-worktrees #worktrees-page,
 MainScreen.-v-reflog #reflog-page, MainScreen.-v-run #run {
     display: block;
 }
-MainScreen.-v-run #side {
+MainScreen.-v-run #side, MainScreen.-v-changes #art {
     display: none;
 }
 MainScreen.-graph #commits {
@@ -221,6 +222,9 @@ MainScreen.-short #art, MainScreen.-art-off #art {
 }
 MainScreen.-art-big #right {
     display: none;
+}
+MainScreen.-art-big.-v-changes #right {
+    display: block;
 }
 MainScreen.-art-big #art {
     display: block;
@@ -244,6 +248,7 @@ class MainScreen(Screen[None]):
         Binding("question_mark", "help", "Help", key_display="?"),
         Binding("q", "app.quit", "Quit"),
         Binding("shift+tab", "cycle_view(-1)", show=False, priority=True),
+        Binding("0", "view('changes')", show=False),
         Binding("1", "view('local')", show=False),
         Binding("2", "view('remote')", show=False),
         Binding("3", "view('cleanup')", show=False),
@@ -265,7 +270,7 @@ class MainScreen(Screen[None]):
         Binding("S", "quick_stash", show=False),
         Binding("W", "auto_fetch", show=False),
         Binding("T", "tag", show=False),
-        Binding("c", "cherry_pick", show=False),
+        Binding("c", "commit_or_pick", show=False),
         Binding("z", "three", show=False),
         Binding("r", "rename", show=False),
         Binding("minus", "previous", show=False),
@@ -340,6 +345,7 @@ class MainScreen(Screen[None]):
                 yield BranchList(id="branches")
                 yield GraphList(id="commits")
                 yield OrbitView(id="orbit")
+                yield ChangesPage(id="changes-page")
                 yield StashPage(id="stash-page")
                 yield TagPage(id="tags-page")
                 yield WorktreePage(id="worktrees-page")
@@ -363,6 +369,7 @@ class MainScreen(Screen[None]):
         self.query_one("#tabs", Static).auto_links = False
         self.query_one("#topbar", Static).auto_links = False
         self.pages: dict[str, Page] = {
+            "changes": self.query_one(ChangesPage),
             "stash": self.query_one(StashPage),
             "tags": self.query_one(TagPage),
             "worktrees": self.query_one(WorktreePage),
@@ -398,7 +405,7 @@ class MainScreen(Screen[None]):
             mode == "off"
             or self.has_class("-narrow")
             or self.has_class("-no-detail")
-            or self.view == "run"
+            or self.view in ("run", "changes")
             or (mode == "tile" and self.has_class("-short"))
         )
         self.tile.playing = not hidden and self.app.app_focus
@@ -470,6 +477,14 @@ class MainScreen(Screen[None]):
             and time.time() - self._last_fetch >= self.auto_fetch * 60
         ):
             self._background_fetch()
+        if (
+            self.view == "changes"
+            and not self.busy
+            and self.app.screen is self
+            and self.app.app_focus
+            and time.monotonic() - self._last_refresh >= 2
+        ):
+            self.pages["changes"].poll()  # edits made in your editor show up by themselves
 
     # ------------------------------------------------------- state / rows
 
@@ -507,6 +522,8 @@ class MainScreen(Screen[None]):
         self._rebuild(keep)
         if self.view in PAGES:
             self.page.reload()
+        if self.view != "changes":
+            self.pages["changes"].reload()  # its count shows on the tab
         self._update_topbar()
         self._update_chrome()
         conflicts_before, self._prev_conflicts = self._prev_conflicts, state.conflicts
@@ -578,6 +595,10 @@ class MainScreen(Screen[None]):
                 cleanup=str(len(state.cleanup)),
                 stash=str(state.stashes) if state.stashes else "",
             )
+        changes = self.pages["changes"]
+        if changes.loaded:
+            files = change_counts(changes.all_rows)[2]
+            counts["changes"] = str(files) if files else ""
         for view in ("tags", "worktrees"):
             page = self.pages[view]
             if page.loaded and (view == "tags" or len(page.all_rows) > 1):
@@ -593,7 +614,7 @@ class MainScreen(Screen[None]):
         crashed = group is not None and any(s.status == "crashed" for s in group.services)
         text = Text(no_wrap=True, overflow="ellipsis")
         compact = self.size.width < 120
-        for number, view in enumerate(VIEWS, 1):
+        for number, view in enumerate(VIEWS):  # Changes is 0, Local 1, …
             click = {"@click": f"screen.view('{view}')"}
             label = _VIEW_LABELS[view]
             count = counts[view]
@@ -622,6 +643,7 @@ class MainScreen(Screen[None]):
             page = self.page
             notes = [f"{len(page.rows)} shown"] if self.filter_text else []
             notes.append({
+                "changes": "space stages · c commits · d discards",
                 "stash": "enter applies · p pops · o diff",
                 "tags": "◆ annotated · ◇ lightweight",
                 "worktrees": "enter opens one in mogit",
@@ -1592,6 +1614,42 @@ class MainScreen(Screen[None]):
             ("\nThis rewrites the commits on your current branch.", p.YELLOW),
         )
         self._confirm_integrate(f"rebasing onto {label}", run, "Rebase branch", line)
+
+    def action_commit_or_pick(self) -> None:
+        if self.view == "graph":
+            self.action_cherry_pick()
+        else:
+            self.action_commit()
+
+    def action_commit(self) -> None:
+        state = self.state
+        if state is None:
+            return
+        if state.conflicts:
+            self.notify("Resolve the conflicts first · C opens the resolver", severity="warning")
+            return
+        if not (state.staged or state.unstaged or state.untracked) and not state.operation:
+            self.notify("Nothing to commit · the working tree is clean", severity="warning")
+            return
+        page, repo = self.pages["changes"], self.repo
+
+        def keep_draft(draft: tuple[str, str]) -> None:
+            page.draft = draft
+
+        def answered(plan: CommitPlan | None) -> None:
+            if plan is None:
+                return
+
+            summary, _, body = plan.message.partition("\n\n")
+            page.draft = (summary, body)  # kept if the commit fails, say a hook refuses it
+
+            def done() -> None:
+                page.draft = ("", "")
+
+            self.run_git("committing", lambda: repo.commit(plan.message, stage_all=plan.stage_all), after=done)
+
+        branch = "" if state.detached else state.head
+        self.app.push_screen(CommitScreen(repo, branch, page.draft, keep_draft), answered)
 
     def action_cherry_pick(self) -> None:
         if self.view != "graph":

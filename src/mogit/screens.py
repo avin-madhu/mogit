@@ -17,7 +17,7 @@ from textual.widgets import Input, Static
 from . import palette as p
 
 _MODAL_CSS = """
-ConfirmScreen, PromptScreen, HelpScreen, ThemeScreen, ChoiceScreen, PickerScreen, SearchScreen,
+ConfirmScreen, PromptScreen, HelpScreen, ThemeScreen, ChoiceScreen, PickerScreen, SearchScreen, CommitScreen,
 AmendScreen, MessageScreen, StatsScreen, TagScreen, ServiceScreen {
     align: center middle;
     background: $background 70%;
@@ -247,11 +247,22 @@ HELP = [
             ("↑ ↓  j k", "move"),
             ("g  G", "first / last"),
             ("tab", "next tab (shift+tab: back)"),
+            ("0", "changes: stage and commit"),
             ("1 2 3 4", "local / remote / cleanup / graph"),
             ("5 6 7 8 9", "stash / tags / worktrees / reflog / run"),
             ("/", "filter (esc clears)"),
             ("s", "sort: recent / name"),
             ("i", "toggle detail pane"),
+        ],
+    ),
+    (
+        "Changes",
+        [
+            ("c", "commit (from any tab but the graph)"),
+            ("space  enter", "stage / unstage the file or group"),
+            ("a", "stage all, or unstage all"),
+            ("o", "diff of the file"),
+            ("d", "discard the file's changes"),
         ],
     ),
     (

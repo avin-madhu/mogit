@@ -1199,6 +1199,108 @@ class Repo:
         out = self.git("branch", "-r", "--contains", "HEAD", "--format=%(refname:short)", check=False)
         return [name for name in out.split() if not name.endswith("/HEAD")]
 
+    # ------------------------------------------------------ stage / commit
+
+    def has_head(self) -> bool:
+        return bool(self.git("rev-parse", "--verify", "--quiet", "HEAD", check=False).strip())
+
+    def numstat(self, *, staged: bool) -> dict[str, tuple[int | None, int | None]]:
+        """Lines added and removed per file, staged or not (None for binary files)."""
+        args = ["diff", "--numstat", "-z", "--no-color", "--no-ext-diff", "--no-renames"]
+        if staged:
+            if not self.has_head():
+                args += ["--cached", EMPTY_TREE]
+            else:
+                args.append("--cached")
+        out = self.git(*args, check=False)
+        found: dict[str, tuple[int | None, int | None]] = {}
+        for item in out.split("\0"):
+            parts = item.split("\t", 2)
+            if len(parts) == 3 and parts[2]:
+                added, removed, path = parts
+                found[path] = (None, None) if added == "-" else (int(added), int(removed))
+        return found
+
+    def stage(self, paths: list[str]) -> str:
+        self.git("add", "-A", "--", *paths)
+        return ""
+
+    def unstage(self, paths: list[str]) -> str:
+        if self.has_head():
+            self.git("restore", "--staged", "--", *paths)
+        else:
+            self.git("rm", "--cached", "-r", "-q", "--", *paths)
+        return ""
+
+    def stage_all(self) -> str:
+        self.git("add", "-A")
+        return ""
+
+    def unstage_all(self) -> str:
+        if self.has_head():
+            self.git("reset", "-q")
+        else:
+            self.git("rm", "--cached", "-r", "-q", "--", ".")
+        return ""
+
+    def discard(self, path: str, *, untracked: bool) -> str:
+        """Throw away the unstaged edits to a file, or delete a file git does not track."""
+        if untracked:
+            self.git("clean", "-f", "-q", "--", path)
+            return f"Deleted {path}"
+        self.git("restore", "--worktree", "--", path)
+        return f"Discarded the changes to {path}"
+
+    def diff_file(self, path: str, *, staged: bool, untracked: bool = False) -> FileDiff | None:
+        """One file's staged or unstaged changes; an untracked file shows as all new."""
+        if untracked:
+            target = self.root / path
+            try:
+                data = target.read_bytes()[: 2_000_000]
+            except OSError:
+                return None
+            change = FileDiff(path, status="A")
+            if b"\0" in data[:8000]:
+                change.binary = True
+                return change
+            lines = data.decode("utf-8", errors="replace").splitlines()
+            change.insertions = len(lines)
+            change.truncated = len(lines) > _DIFF_FILE_LINES
+            lines = lines[:_DIFF_FILE_LINES]
+            change.lines = [DiffLine("@", f"@@ -0,0 +1,{len(lines)} @@ new file")]
+            change.lines += [DiffLine("+", text, None, number) for number, text in enumerate(lines, 1)]
+            return change
+        args = ["--cached"] if staged else []
+        if staged and not self.has_head():
+            args.append(EMPTY_TREE)
+        files = self._diff(*args, "--", path)
+        return files[0] if files else None
+
+    def commit(self, message: str, *, stage_all: bool = False) -> str:
+        if stage_all:
+            self.git("add", "-A")
+        path = self.git_dir / "MOGIT_COMMIT_MSG"
+        path.write_text(message.rstrip() + "\n", encoding="utf-8")
+        try:
+            self.git("commit", "--cleanup=strip", "-F", str(path))
+        finally:
+            path.unlink(missing_ok=True)
+        short = self.git("rev-parse", "--short", "HEAD", check=False).strip()
+        subject = message.strip().splitlines()[0]
+        return f"Committed {short} · {subject}"
+
+    def merge_message(self) -> str:
+        """The message git prepared for a merge or cherry-pick in progress, without comments."""
+        for name in ("MERGE_MSG", "SQUASH_MSG"):
+            target = self.git_dir / name
+            if target.exists():
+                try:
+                    text = target.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                return "\n".join(line for line in text.splitlines() if not line.startswith("#")).strip()
+        return ""
+
     def amend(self, message: str, *, add: list[str], unstage: list[str], drop: list[str]) -> str:
         if drop:
             if not self.diff_parents("HEAD"):

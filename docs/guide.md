@@ -7,6 +7,7 @@ Everything mogit can do, and the command or key for each thing.
 - [The screen](#the-screen)
 - [Reading branch status](#reading-branch-status)
 - [Views](#views)
+- [Staging and committing](#staging-and-committing)
 - [Working with branches](#working-with-branches)
 - [Syncing with the remote](#syncing-with-the-remote)
 - [Cleaning up branches](#cleaning-up-branches)
@@ -84,12 +85,13 @@ If the folder is not a git repository, mogit prints git's message and exits with
 ```
 
 - **Top bar**: repository name, current branch and its upstream status, working-tree
-  counts (`!` conflicted, `+` staged, `~` modified, `?` untracked), stash count (`≡`), a
+  counts (`!` conflicted, `+` staged, `~` modified, `?` untracked; click them for the
+  Changes tab), stash count (`≡`), a
   pill while a merge or rebase is in progress, and the base branch on the right. While
   git is working, the right side shows a spinner and what is running. When services are
   running it shows how many (and any crash), and with background fetch on it shows how
   long ago the last fetch was.
-- **Tab bar**: the nine views with a count on each; click one or press its number.
+- **Tab bar**: the ten views with a count on each; click one or press its number.
 - **Branch list**: one row per branch. The other tabs show their own list here.
 - **Details**: everything about the highlighted branch. `J` and `K` scroll it, `i` hides
   the whole side column.
@@ -152,9 +154,12 @@ green `●` are not in the base yet.
 | --- | --- |
 | `tab` | Next view |
 | `shift+tab` | Previous view |
+| `0` | Jump to Changes |
 | `1` `2` `3` `4` | Jump to Local, Remote, Cleanup, Graph |
 | `5` `6` `7` `8` `9` | Jump to Stash, Tags, Worktrees, Reflog, Run |
 
+- **Changes**: what you have changed since the last commit, staged and not. See
+  [Staging and committing](#staging-and-committing).
 - **Local**: your local branches. The current branch is always first.
 - **Remote**: branches on your remotes, with the author of the last commit. `enter`
   checks one out as a local tracking branch. `d` deletes it on the remote.
@@ -182,6 +187,49 @@ In every view:
 | `y` | Copy the branch name to the clipboard (in the Graph: the commit id) |
 
 mogit also refreshes by itself when its terminal window regains focus.
+
+## Staging and committing
+
+Press `0` for the Changes tab, or click the change counts in the top bar. Files are listed
+in groups:
+
+- **Conflicts**: files a merge, rebase or cherry-pick could not combine. `enter` or `C`
+  opens the conflict resolver.
+- **Staged**: changes that go into the next commit (`●`).
+- **Not staged**: edits and new files that stay out of the next commit until you stage
+  them (`○`).
+
+A file staged and then edited again shows in both groups: the staged version goes in,
+the newer edits do not. The side pane shows the highlighted file's diff, with syntax
+colours. The tab re-reads the files every few seconds while it is open, so edits from
+your editor show up by themselves.
+
+| Key | Action |
+| --- | --- |
+| `space` | Stage or unstage the file (on a group heading: the whole group) |
+| `enter` | The same, or double-click |
+| `a` | Stage everything, or unstage everything when it is all staged |
+| `c` | Commit |
+| `o` | Full diff of the file (on a heading: all your changes) |
+| `d` | Discard the file's unstaged changes, or delete a new file (asks first) |
+| `y` | Copy the path |
+
+### The commit dialog
+
+`c` opens it from any tab except the Graph, where `c` cherry-picks. It has:
+
+- **Summary**: one line saying what the commit does. A counter turns yellow past 50
+  characters and red past 72, the lengths most tools show in full.
+- **Description**: optional; as many lines as you like.
+- **What goes in**: the staged files. If nothing is staged, a tick box offers to stage
+  every change and commit all of it.
+
+`enter` in the summary or `ctrl+s` anywhere commits; `tab` moves to the description.
+`esc` closes the dialog and keeps what you wrote for the next time you press `c`, and so
+does a commit that fails (for example when a pre-commit hook refuses it). After a
+merge that stopped on conflicts, the dialog starts with the message git prepared.
+
+To change the last commit instead, use `e` ([Amending the last commit](#amending-the-last-commit)).
 
 ## Working with branches
 
@@ -709,6 +757,8 @@ the file resets everything to the defaults. Nothing is ever written into your re
   refuses to delete the base branch.
 - Going to a commit never moves or deletes a branch. `-` brings you back.
 - Merge, rebase, cherry-pick and abort ask before they run.
+- Discarding a file's changes or deleting a new file in the Changes tab always asks, and
+  only touches changes that are not staged.
 - Amend and the history editor say so when the commits are already pushed, and the
   history editor stashes your uncommitted changes around the rewrite.
 - Undo in the reflog uses `git reset --keep`, which refuses to overwrite uncommitted
@@ -728,6 +778,7 @@ the file resets everything to the defaults. Nothing is ever written into your re
 | `g` `G` / `home` `end` | First / last |
 | `pageup` `pagedown` | Move a page |
 | `tab` / `shift+tab` | Next / previous view |
+| `0` | Changes |
 | `1` `2` `3` `4` | Local / Remote / Cleanup / Graph |
 | `5` `6` `7` `8` `9` | Stash / Tags / Worktrees / Reflog / Run |
 | `/` | Filter (`esc` clears) |
@@ -750,7 +801,7 @@ the file resets everything to the defaults. Nothing is ever written into your re
 | `P` | Push (sets the upstream on the first push) |
 | `m` | Merge the highlighted branch into the current one |
 | `b` | Rebase the current branch onto the highlighted one |
-| `c` | Graph: cherry-pick the commit onto the current branch |
+| `c` | Commit. Graph: cherry-pick the commit onto the current branch |
 | `h` | Graph: jump to the commit you are on |
 | `[` `]` | Graph: previous / next branch tip |
 | `z` | Graph: 3D view on or off |
@@ -776,7 +827,7 @@ the file resets everything to the defaults. Nothing is ever written into your re
 | `q` | Quit |
 
 In dialogs: `y` or `enter` confirms, `n` or `esc` cancels. Dialogs with a text box save
-with `ctrl+s`. The Stash, Tags, Worktrees, Reflog and Run tabs, and the diff, blame,
+with `ctrl+s`. The Changes, Stash, Tags, Worktrees, Reflog and Run tabs, and the diff, blame,
 history and conflict screens, have their own keys: see their sections above, the footer,
 or `?`.
 

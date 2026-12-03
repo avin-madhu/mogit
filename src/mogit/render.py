@@ -130,11 +130,12 @@ def topbar(
             (state.untracked, "?", "untracked", p.MUTED),
         ]
         shown = [c for c in changes if c[0]]
+        click = {"@click": "screen.view('changes')"}  # the counts open the Changes tab
         if not shown:
-            left.append("✓ clean", style=p.FAINT)
+            left.append("✓ clean", style=Style(color=p.FAINT, meta=click))
         for count, glyph, word, color in shown:
-            left.append(f"{glyph}{count}", style=Style(color=color, bold=True))
-            left.append(" " if compact else f" {word}  ", style=p.MUTED)
+            left.append(f"{glyph}{count}", style=Style(color=color, bold=True, meta=click))
+            left.append(" " if compact else f" {word}  ", style=Style(color=p.MUTED, meta=click))
         if state.stashes:
             left.append(f"≡{state.stashes}", style=Style(color=p.PURPLE, bold=True))
             left.append("" if compact else " stashed", style=p.MUTED)
@@ -324,7 +325,12 @@ def detail_view(
         buttons.append("  ")
         buttons.append_text(_button("o", "What it brings", "screen.diff"))
     else:
-        buttons.append_text(_button("o", "Your changes", "screen.diff", primary=True))
+        if state.staged or state.unstaged or state.untracked:
+            buttons.append_text(_button("c", "Commit", "screen.commit", primary=True))
+            buttons.append("  ")
+            buttons.append_text(_button("0", "Changes", "screen.view('changes')"))
+        else:
+            buttons.append_text(_button("o", "Your changes", "screen.diff", primary=True))
         buttons.append("  ")
         buttons.append_text(_button("e", "Amend", "screen.amend"))
     if not branch.is_remote:
