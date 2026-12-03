@@ -1,6 +1,6 @@
 # mogit
 <p align="center">
-  <img src="https://chatgpt.com/s/m_6b11558cf6308191ad00962063cc259e" alt="mogit logo" width="800">
+  <img src="https://pin.it/3eSSkYlol" alt="mogit logo" width="800">
 </p>
 
 A branch-first git TUI, built with [Textual](https://textual.textualize.io/).
