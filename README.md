@@ -11,7 +11,8 @@ A branch-first git TUI, built with [Textual](https://textual.textualize.io/).
   your base branch (`+4 -2`, or a `merged` pill when it is safe to delete).
 - **Fast branch actions.** Switch, create, rename, delete, fetch, pull, push, merge and
   rebase are one key each. Undo brings deleted branches back.
-- **Four views.** Local branches, remote branches, a Cleanup tab and a commit Graph.
+- **Nine tabs.** Local, Remote, Cleanup, Graph, Stash, Tags, Worktrees, Reflog and Run,
+  one number key each.
 - **Commit graph.** Every branch and commit drawn as coloured lanes, with a details tile
   for the highlighted commit. Double-click a commit (or press `enter`) and your files
   move to that version; `-` brings you back.
@@ -20,6 +21,18 @@ A branch-first git TUI, built with [Textual](https://textual.textualize.io/).
 - **Detail pane.** Divergence bar, diff size, and the commits that are not in the base
   branch yet.
 - **3D graph.** The same graph as a rotating tower of helix lanes, one key away.
+- **Diffs, blame and search.** Read any branch, commit, stash or your uncommitted changes
+  as a unified or side-by-side diff; blame a file with an age heat bar; search every
+  commit by message, author, code or file name.
+- **History tools.** Amend the last commit with a checklist of files, squash, reorder,
+  reword or drop commits in a visual history editor, and resolve merge conflicts block
+  by block.
+- **Stash, tags, worktrees, reflog.** Each has its own tab: apply and diff stashes, create
+  and push tags, open another worktree in mogit, and undo back to any point in the reflog.
+- **Run tab.** Start your backend and frontend from mogit and watch their logs side by
+  side, with errors counted, URLs detected and a problems-only filter.
+- **Pins, insights, auto-fetch.** Pin branches to the top, see branch statistics, and let
+  mogit fetch in the background and tell you what changed.
 - **Themes.** Eight colour themes with a live preview; your choice is remembered.
 - **Art tile.** A rotating 3D shape drawn in shaded ASCII, for fun. It can be enlarged or
   switched off.
@@ -70,7 +83,7 @@ On a network that inspects TLS traffic, set `UV_NATIVE_TLS=1` before uv commands
 | --- | --- |
 | `↑` `↓` / `j` `k`, `g` `G` | Move, first / last |
 | `tab` / `shift+tab` | Next / previous view |
-| `1` `2` `3` `4` | Local / Remote / Cleanup / Graph |
+| `1` … `9` | Local / Remote / Cleanup / Graph / Stash / Tags / Worktrees / Reflog / Run |
 | `/` | Filter (fuzzy; `esc` clears) |
 | `enter` | Switch to the branch (remote branches get a tracking local branch) |
 | `-` | Go back to where you were before |
@@ -88,6 +101,13 @@ On a network that inspects TLS traffic, set `UV_NATIVE_TLS=1` before uv commands
 | `c` | Graph: cherry-pick the commit onto the current branch |
 | `h`, `[` `]` | Graph: jump to where you are, previous / next branch tip |
 | `z` | Graph: 3D view on or off (`←` `→` turn, `space` pauses) |
+| `o` / `O` | Diff of the highlighted branch, commit, stash or tag / your uncommitted changes |
+| `B` / `F` | Blame a file / search all commits |
+| `e` / `E` | Amend the last commit / edit history (squash, reorder, reword, drop) |
+| `C` | Resolve merge conflicts |
+| `*` / `I` | Pin a branch to the top / branch insights |
+| `S` / `T` | Stash your changes now / tag the highlighted commit |
+| `W` | Background fetch: off, every 5, 15 or 30 minutes |
 | `A` | Abort a merge, rebase or cherry-pick in progress |
 | `t` | Theme picker |
 | `v` / `V` | Art tile: small, large, off / next shape |
@@ -132,6 +152,37 @@ and every branch winds around it as a helix. It is only a different view, so eve
 click and the commit tile work the same. `←` `→` turn it, `space` pauses it, `z` goes
 back to the flat graph.
 
+## Run and watch
+
+![The Run tab](docs/run.svg)
+
+Press `9` for the Run tab. Add the commands you use to start your project (`n` offers what
+it finds: npm, pnpm, yarn or bun scripts, Django, FastAPI, Flask, Go, Cargo, docker
+compose and Procfile entries), then start them with `enter`, or all at once with `a`.
+Each service shows its state, uptime, the address it is listening on and how many errors
+and warnings it has printed. The log pane follows the highlighted service, or every
+service together on the **All logs** row, and stays pinned to the newest line until you
+scroll up. `w` shows only errors and warnings, `/` filters, `o` opens the URL, `r`
+restarts. Services keep running while you use the other tabs, and mogit stops them when
+you quit. [More in the guide.](docs/guide.md#run-and-watch)
+
+## Tools for everyday work
+
+- `o` opens a diff for whatever is highlighted: what a branch would bring in, a commit, a
+  stash or a tag. `O` shows your uncommitted changes. In the diff, `s` switches to side by
+  side, `]` `[` jump between hunks and `b` blames the file.
+- `B` blames a file. `enter` on a line shows its commit in the graph, `p` blames the
+  version before it.
+- `F` searches every commit by message, author, code (`git log -S`) or file name; `tab`
+  changes what is searched.
+- `e` amends the last commit: edit the message, tick files to add or remove. It warns
+  when the commit is already pushed.
+- `E` opens the history editor for the commits on your branch: `s` squash, `f` fixup,
+  `d` drop, `r` reword, `J` `K` reorder, `enter` rewrites. Your changes are stashed and
+  restored around it.
+- `C` (or a merge that stops on conflicts) opens the conflict resolver: keep ours, theirs
+  or both for each block, then `c` to continue.
+
 ## Themes
 
 ![The theme picker](docs/themes.svg)
@@ -156,4 +207,7 @@ small, large and off. It pauses whenever it is not visible.
 - If local changes block a switch, mogit offers to stash them first.
 - Deleting a remote branch always asks, and the base branch cannot be deleted from the
   remote view.
+- The history editor and amend warn before rewriting commits that are already pushed.
+- "Undo to here" in the reflog uses `git reset --keep`, so uncommitted changes are never
+  thrown away.
 - mogit never force-pushes.

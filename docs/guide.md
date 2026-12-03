@@ -6,11 +6,24 @@ Everything mogit can do, and the command or key for each thing.
 - [Commands](#commands)
 - [The screen](#the-screen)
 - [Reading branch status](#reading-branch-status)
-- [Views: Local, Remote, Cleanup, Graph](#views-local-remote-cleanup-graph)
+- [Views](#views)
 - [Working with branches](#working-with-branches)
 - [Syncing with the remote](#syncing-with-the-remote)
 - [Cleaning up branches](#cleaning-up-branches)
 - [The commit graph](#the-commit-graph)
+- [Diffs](#diffs)
+- [Blame](#blame)
+- [Searching commits](#searching-commits)
+- [Amending the last commit](#amending-the-last-commit)
+- [Editing history](#editing-history)
+- [Resolving conflicts](#resolving-conflicts)
+- [Pins and insights](#pins-and-insights)
+- [Stash](#stash)
+- [Tags](#tags)
+- [Worktrees](#worktrees)
+- [Reflog](#reflog)
+- [Run and watch](#run-and-watch)
+- [Background fetch](#background-fetch)
 - [Themes](#themes)
 - [The art tile](#the-art-tile)
 - [Settings file](#settings-file)
@@ -73,8 +86,11 @@ If the folder is not a git repository, mogit prints git's message and exits with
 - **Top bar**: repository name, current branch and its upstream status, working-tree
   counts (`!` conflicted, `+` staged, `~` modified, `?` untracked), stash count (`≡`), a
   pill while a merge or rebase is in progress, and the base branch on the right. While
-  git is working, the right side shows a spinner and what is running.
-- **Branch list**: one row per branch. The tabs in its title are the four views.
+  git is working, the right side shows a spinner and what is running. When services are
+  running it shows how many (and any crash), and with background fetch on it shows how
+  long ago the last fetch was.
+- **Tab bar**: the nine views with a count on each; click one or press its number.
+- **Branch list**: one row per branch. The other tabs show their own list here.
 - **Details**: everything about the highlighted branch. `J` and `K` scroll it, `i` hides
   the whole side column.
 - **Art tile**: a rotating 3D shape. See [The art tile](#the-art-tile).
@@ -130,13 +146,14 @@ The detail pane adds the last commit, a divergence bar against the base, the siz
 diff against the base (files, insertions, deletions) and the commit list. Commits with a
 green `●` are not in the base yet.
 
-## Views: Local, Remote, Cleanup, Graph
+## Views
 
 | Key | Action |
 | --- | --- |
 | `tab` | Next view |
 | `shift+tab` | Previous view |
 | `1` `2` `3` `4` | Jump to Local, Remote, Cleanup, Graph |
+| `5` `6` `7` `8` `9` | Jump to Stash, Tags, Worktrees, Reflog, Run |
 
 - **Local**: your local branches. The current branch is always first.
 - **Remote**: branches on your remotes, with the author of the last commit. `enter`
@@ -146,6 +163,9 @@ green `●` are not in the base yet.
 - **Graph**: every branch and commit drawn as a graph, with a tile of details for the
   highlighted commit. `enter` or a double-click moves your files to that commit. See
   [The commit graph](#the-commit-graph).
+- **Stash**, **Tags**, **Worktrees**, **Reflog**: see their sections below.
+- **Run**: start your project's services and watch their logs. See
+  [Run and watch](#run-and-watch).
 
 In every view:
 
@@ -357,6 +377,231 @@ focus.
 The graph shows the newest 2,000 commits. While a filter is active the lanes are hidden,
 because the commits between the matches are missing.
 
+## Diffs
+
+`o` opens a diff for whatever is highlighted:
+
+| Where | What `o` shows |
+| --- | --- |
+| Local or Remote, another branch | What merging it into the current branch would bring in |
+| Local, the current branch | Your uncommitted changes |
+| Graph | The commit, against its first parent |
+| Stash | The stashed changes, untracked files included |
+| Tags / Reflog | The commit the tag or entry points at |
+
+`O` always shows your uncommitted changes, staged and unstaged together.
+
+The diff screen has the changed files on the left and the diff on the right, with syntax
+colours and the changed words inside a line highlighted.
+
+| Key | Action |
+| --- | --- |
+| `tab` | Move between the file list and the diff |
+| `n` / `N` | Next / previous file |
+| `]` / `[` | Next / previous hunk |
+| `s` | Unified or side by side |
+| `b` | Blame the file |
+| `J` `K` | Scroll the diff |
+| `y` | Copy the file path |
+| `esc` or `q` | Close |
+
+## Blame
+
+`B` asks for a file (fuzzy search, files you have changed first) and shows who last
+changed each line. Lines from the same commit are grouped, and the bar on the left gets
+warmer the newer the change is.
+
+| Key | Action |
+| --- | --- |
+| `enter` | Show the line's commit in the graph |
+| `o` | Diff of that commit |
+| `p` | Blame the file as it was just before that commit |
+| `]` / `[` | Next / previous commit block |
+| `y` | Copy the commit id |
+
+## Searching commits
+
+`F` searches every commit on every branch. Results appear as you type.
+
+| Mode | Finds commits whose |
+| --- | --- |
+| message | message contains the text |
+| author | author name or email contains the text |
+| code | changes add or remove the text (`git log -S`) |
+| file | changes touch a path containing the text |
+
+`tab` and `shift+tab` change the mode (or click it). `enter` shows the commit in the
+graph, `ctrl+o` opens its diff.
+
+## Amending the last commit
+
+`e` opens the amend dialog: the full message to edit, and a checklist of files. Files
+already in the commit are ticked; untick one to take it out of the commit (the change
+stays in your files). Tick a modified or untracked file to add it. `space` toggles,
+`ctrl+s` applies. If the commit is already on its upstream, the dialog says so, because
+amending it means you have to force-push.
+
+## Editing history
+
+`E` opens the history editor for the commits on your branch that are not on its upstream
+(or the base branch). In the Graph tab it starts from the highlighted commit instead.
+
+| Key | Action |
+| --- | --- |
+| `p` | Pick: keep the commit as it is |
+| `s` | Squash into the commit above, combining the messages |
+| `f` | Fixup: squash, keeping only the message above |
+| `d` | Drop the commit |
+| `r` or `e` | Reword the message |
+| `K` / `J` (or `alt` / `shift` with the arrows) | Move the commit up / down |
+| `u` | Reset to the original plan |
+| `enter` | Rewrite |
+
+The list runs oldest first, like `git rebase -i`. Uncommitted changes are stashed for the
+rewrite and put back afterwards. If the rewrite stops on a conflict, the conflict
+resolver opens. Merges in the range are not supported, and it warns when the commits are
+already pushed.
+
+## Resolving conflicts
+
+When a merge, rebase or cherry-pick stops on conflicts, the resolver opens by itself;
+`C` opens it at any time. Each conflicted file is on the left. On the right, every
+conflict block shows **ours** and **theirs** side by side with some context.
+
+| Key | Action |
+| --- | --- |
+| `o` / `t` / `b` | Keep ours / theirs / both for the highlighted block |
+| `O` / `T` | Keep ours / theirs for the whole file |
+| `]` `[` or `n` `N` | Next / previous block |
+| `e` | Open the file in `$EDITOR` |
+| `a` | Mark the file resolved (`git add`) |
+| `c` | Continue the merge, rebase or cherry-pick |
+| `A` | Abort it |
+
+A file is marked resolved automatically when no conflict markers are left in it.
+
+## Pins and insights
+
+`*` pins the highlighted branch: pinned branches stay at the top of the Local tab, just
+under the current branch, with a `★`. Pins are kept per repository.
+
+`I` opens branch insights: how many branches there are, how many are merged, stale or
+unpushed, and a table of every local branch with its age, commits not in base and
+commits behind. `s` changes the sort, `enter` jumps to the branch.
+
+## Stash
+
+Press `5`. Every stash with the branch it was made on, its message and age.
+
+| Key | Action |
+| --- | --- |
+| `enter` | Apply (keep the stash) |
+| `p` | Pop (apply and drop) |
+| `d` | Drop |
+| `o` | Diff |
+| `b` | Make a new branch from the stash |
+| `n` | Stash your changes now (also `S` from any tab) |
+
+`S` asks for a message and stashes everything, untracked files included.
+
+## Tags
+
+Press `6`. Tags newest first, with the commit, whether they are annotated and their
+message.
+
+| Key | Action |
+| --- | --- |
+| `enter` | Go to the tagged commit |
+| `space` | Show it in the graph |
+| `n` | New tag on the current commit (`T` in the Graph tags the highlighted commit) |
+| `d` | Delete locally, or locally and on the remote |
+| `P` | Push the tag |
+| `o` | Diff of the tagged commit |
+| `y` | Copy the name |
+
+The new-tag dialog makes an annotated tag when you write a message (`ctrl+t` toggles).
+
+## Worktrees
+
+Press `7`. Every worktree of the repository with its branch, its uncommitted changes and
+its last commit.
+
+| Key | Action |
+| --- | --- |
+| `enter` | Open that worktree in mogit |
+| `n` | New worktree: pick or type a branch, then a folder (next to this one by default) |
+| `d` | Remove (the dialog turns red when it has uncommitted changes) |
+| `x` | Prune worktrees whose folder is gone |
+| `y` | Copy the path |
+
+Opening another worktree keeps the first one's screen as it was, so you can go back and
+forth. When you quit, mogit prints the `cd` command for the folder you ended in.
+
+## Reflog
+
+Press `8`. Every place `HEAD` has been: commits, checkouts, resets, rebases, amends.
+Entries whose commit is no longer on any branch or tag are marked **lost**, because the
+reflog is the only way back to them.
+
+| Key | Action |
+| --- | --- |
+| `enter` | Go to the commit |
+| `u` | Undo to here: move the current branch back to this point (`git reset --keep`) |
+| `n` | New branch at this commit |
+| `space` | Show it in the graph |
+| `o` | Diff |
+| `y` | Copy the commit id |
+
+`git reset --keep` refuses to run when it would overwrite uncommitted changes, so undo
+never loses work.
+
+## Run and watch
+
+Press `9`. The Run tab starts the commands you use to run your project and shows their
+logs.
+
+**Adding a service.** `n` looks through the repository and offers what it finds:
+`package.json` scripts (`dev`, `start`) for npm, pnpm, yarn or bun, Django `manage.py`,
+FastAPI and Flask apps, Go and Cargo projects, `docker compose` files and Procfile
+entries. It looks in the root and in folders such as `frontend`, `backend`, `web`, `api`
+and `server`. Pick one, or choose to type your own: a name, the command, the folder to
+run it in, and optionally a log file to follow as well. Services are saved per
+repository.
+
+**The list** shows each service's state (running with its uptime, stopped, exited or
+crashed), the address it is listening on once it prints one, and how many errors (`✕`)
+and warnings (`▲`) it has printed. With two or more services, the first row is
+**All logs**, which interleaves every service's output with a coloured name on each line.
+
+**The log** colours errors, warnings, URLs and HTTP status codes, keeps the last 5,000
+lines per service, and sticks to the newest line. Scroll up and it stops following;
+`space` jumps back to the bottom.
+
+| Key | Action |
+| --- | --- |
+| `enter` | Start or stop the service (on All logs: all of them) |
+| `a` | Start everything, or stop everything |
+| `r` | Restart |
+| `n` / `e` / `d` | Add / edit / remove a service |
+| `o` | Open the service's address in the browser |
+| `w` | Show only errors and warnings |
+| `/` | Filter the log |
+| `c` | Clear the log |
+| `L` | Wrap long lines on or off |
+| `J` `K` / `space` | Scroll the log / back to the newest line |
+| `y` | Copy the last 300 lines |
+
+Services keep running while you use other tabs. The top bar shows how many are running,
+with their error count, and a notification appears when one crashes or starts listening.
+Quitting mogit asks first and then stops them, including their child processes.
+
+## Background fetch
+
+`W` cycles background fetching between off, every 5, 15 and 30 minutes. The top bar shows
+the interval and when the last fetch happened. When a fetch brings something new (new
+commits on a remote branch, or new branches), a notification says what, and the branch
+list updates. It only fetches; it never pulls or changes your files.
+
 ## Themes
 
 Press `t` to open the theme picker.
@@ -413,7 +658,7 @@ are not looking at it. `mogit --no-art` hides it for one run.
 
 ## Settings file
 
-mogit keeps five settings in a small JSON file:
+mogit keeps its settings in a small JSON file:
 
 ```json
 {
@@ -421,7 +666,15 @@ mogit keeps five settings in a small JSON file:
   "art": "tile",
   "shape": "branches",
   "graph": "all",
-  "graph_view": "flat"
+  "graph_view": "flat",
+  "auto_fetch": 0,
+  "pins": { "c:\\code\\shop": ["feature/login"] },
+  "services": {
+    "c:\\code\\shop": [
+      { "name": "api", "command": "uv run uvicorn main:app --reload", "cwd": "backend", "log_file": "" },
+      { "name": "web", "command": "npm run dev", "cwd": "frontend", "log_file": "" }
+    ]
+  }
 }
 ```
 
@@ -432,6 +685,9 @@ mogit keeps five settings in a small JSON file:
 | `shape` | `branches`, `knot`, `donut` or `helix` | `V` |
 | `graph` | `all`, `local` or `current` | `s` in the Graph tab |
 | `graph_view` | `flat` or `3d` | `z` |
+| `auto_fetch` | `0` (off), `5`, `15` or `30` minutes | `W` |
+| `pins` | pinned branches, per repository folder | `*` |
+| `services` | Run tab services, per repository folder | `n` `e` `d` in the Run tab |
 
 | System | Location |
 | --- | --- |
@@ -453,6 +709,14 @@ the file resets everything to the defaults. Nothing is ever written into your re
   refuses to delete the base branch.
 - Going to a commit never moves or deletes a branch. `-` brings you back.
 - Merge, rebase, cherry-pick and abort ask before they run.
+- Amend and the history editor say so when the commits are already pushed, and the
+  history editor stashes your uncommitted changes around the rewrite.
+- Undo in the reflog uses `git reset --keep`, which refuses to overwrite uncommitted
+  changes.
+- The remove-worktree dialog turns red when the worktree has uncommitted changes, and the
+  main worktree and the one you are in cannot be removed.
+- Services started from the Run tab are stopped, with their child processes, when mogit
+  quits.
 - mogit never force-pushes, never rewrites history unless you ask for a rebase, and never
   runs a network command you did not press a key for.
 
@@ -465,6 +729,7 @@ the file resets everything to the defaults. Nothing is ever written into your re
 | `pageup` `pagedown` | Move a page |
 | `tab` / `shift+tab` | Next / previous view |
 | `1` `2` `3` `4` | Local / Remote / Cleanup / Graph |
+| `5` `6` `7` `8` `9` | Stash / Tags / Worktrees / Reflog / Run |
 | `/` | Filter (`esc` clears) |
 | `s` | Sort: recent or name. Graph: all, local or current branch |
 | `i` | Show or hide the side column |
@@ -490,6 +755,18 @@ the file resets everything to the defaults. Nothing is ever written into your re
 | `[` `]` | Graph: previous / next branch tip |
 | `z` | Graph: 3D view on or off |
 | `←` `→` / `space` | 3D graph: turn it by hand / pause the rotation |
+| `o` | Diff of the highlighted branch, commit, stash or tag |
+| `O` | Diff of your uncommitted changes |
+| `B` | Blame a file |
+| `F` | Search all commits |
+| `e` | Amend the last commit |
+| `E` | Edit history: squash, reorder, reword, drop |
+| `C` | Resolve conflicts |
+| `*` | Pin or unpin the branch |
+| `I` | Branch insights |
+| `S` | Stash your changes now |
+| `T` | Tag the commit |
+| `W` | Background fetch: off, 5, 15, 30 minutes |
 | `A` | Abort a merge, rebase or cherry-pick in progress |
 | `R` | Refresh |
 | `t` | Theme picker |
@@ -498,7 +775,10 @@ the file resets everything to the defaults. Nothing is ever written into your re
 | `?` | Help |
 | `q` | Quit |
 
-In dialogs: `y` or `enter` confirms, `n` or `esc` cancels.
+In dialogs: `y` or `enter` confirms, `n` or `esc` cancels. Dialogs with a text box save
+with `ctrl+s`. The Stash, Tags, Worktrees, Reflog and Run tabs, and the diff, blame,
+history and conflict screens, have their own keys: see their sections above, the footer,
+or `?`.
 
 ## Troubleshooting
 
@@ -511,4 +791,7 @@ In dialogs: `y` or `enter` confirms, `n` or `esc` cancels.
 | Colours look wrong or washed out | The terminal does not support 24-bit colour, or `NO_COLOR` is set in the environment. |
 | Box corners or arrows show as `?` | Use a font with good Unicode coverage, such as Cascadia Code or JetBrains Mono. |
 | The art tile is missing | The window is under 96 columns or 24 rows, the side column is hidden (`i`), or the tile is off (press `v`). |
+| A service shows no address | mogit picks up the first `http://` or `https://` URL the service prints. Some tools print it only after the first build. |
+| A service's output appears in bursts | The program buffers its output when it is not in a terminal. For Python set `PYTHONUNBUFFERED=1` (or use `python -u`). |
+| The history editor refuses to start | The range contains a merge commit, or more than 300 commits. Use `git rebase -i` in a terminal for those. |
 | uv reports `invalid peer certificate` | Set `UV_NATIVE_TLS=1`. |

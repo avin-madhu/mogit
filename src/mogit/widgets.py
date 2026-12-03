@@ -199,6 +199,7 @@ class BranchList(CursorList):
         super().__init__(id=id)
         self.rows: list[Branch] = []
         self.marked: set[str] = set()
+        self.pins: set[str] = set()
         self.remote_view = False
         self.base_label = ""
         self.empty_message = "Loading branches…"
@@ -276,6 +277,8 @@ class BranchList(CursorList):
             line.append("◆", style=p.YELLOW)
         elif branch.is_current:
             line.append("●", style=p.GREEN)
+        elif branch.name in self.pins:
+            line.append("★", style=p.YELLOW)
         elif branch.tracked_by:
             line.append("✓", style=p.GREEN)  # remote branch you have locally
         else:

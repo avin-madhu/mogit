@@ -96,7 +96,12 @@ def base_text(branch: Branch) -> Text:
 
 
 def topbar(
-    state: RepoState | None, repo_name: str, busy: str, frame: int, compact: bool = False
+    state: RepoState | None,
+    repo_name: str,
+    busy: str,
+    frame: int,
+    compact: bool = False,
+    extra: Text | None = None,
 ) -> RenderableType:
     left = Text(no_wrap=True, overflow="ellipsis")
     left.append(" mogit ", style=Style(color=p.BG, bgcolor=p.BLUE, bold=True))
@@ -140,6 +145,8 @@ def topbar(
         right = Text(no_wrap=True)
         right.append(f"{SPINNER[frame % len(SPINNER)]} ", style=p.YELLOW)
         right.append(busy, style=p.YELLOW)
+    if extra is not None and extra.plain:
+        right = Text.assemble(extra, right)
     grid = Table.grid(expand=True)
     grid.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
     grid.add_column(justify="right", no_wrap=True)
@@ -280,9 +287,12 @@ def cleanup_verdict(branch: Branch, state: RepoState) -> list[RenderableType]:
 
 
 def detail_view(
-    branch: Branch, state: RepoState, detail: Detail | None, *, cleanup: bool = False
+    branch: Branch, state: RepoState, detail: Detail | None, *, cleanup: bool = False, pinned: bool = False
 ) -> RenderableType:
     pills = Text(no_wrap=True)
+    if pinned:
+        pills.append_text(pill("★ pinned", p.YELLOW, p.YELLOW_TINT))
+        pills.append(" ")
     if branch.is_current:
         pills.append_text(pill("current", p.GREEN, p.GREEN_TINT))
     if branch.is_base:
@@ -308,7 +318,19 @@ def detail_view(
     meta.append(f"  {branch.author}", style=p.MUTED)
     meta.append(f"  {relative_time(branch.timestamp, long=True)}", style=p.FAINT)
 
-    parts: list[RenderableType] = [title, meta, Text(branch.subject, style=p.TEXT), Text()]
+    buttons = Text(no_wrap=True, overflow="ellipsis")
+    if not branch.is_current:
+        buttons.append_text(_button("enter", "Switch", "screen.switch", primary=True))
+        buttons.append("  ")
+        buttons.append_text(_button("o", "What it brings", "screen.diff"))
+    else:
+        buttons.append_text(_button("o", "Your changes", "screen.diff", primary=True))
+        buttons.append("  ")
+        buttons.append_text(_button("e", "Amend", "screen.amend"))
+    if not branch.is_remote:
+        buttons.append("  ")
+        buttons.append_text(_button("*", "Unpin" if pinned else "Pin", "screen.pin"))
+    parts: list[RenderableType] = [title, meta, Text(branch.subject, style=p.TEXT), Text(), buttons, Text()]
     if cleanup and not branch.is_remote:
         parts += [*cleanup_verdict(branch, state), Text()]
     parts += _upstream_section(branch)
@@ -522,7 +544,11 @@ def commit_view(
     if not commit.head:
         buttons.append_text(_button("enter", "Go here", "screen.switch", primary=True))
         buttons.append("  ")
+    buttons.append_text(_button("o", "Diff", "screen.diff"))
+    buttons.append("  ")
     buttons.append_text(_button("n", "Branch", "screen.new"))
+    buttons.append("  ")
+    buttons.append_text(_button("T", "Tag", "screen.tag"))
     buttons.append("  ")
     buttons.append_text(_button("y", "Copy id", "screen.copy"))
     parts += [Text(), buttons]

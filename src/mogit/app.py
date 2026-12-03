@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Callable
 
@@ -17,21 +18,62 @@ from textual.widgets import Footer, Input, Label, Static
 
 from . import art, config, graph
 from . import palette as p
+from .amend import AmendPlan, AmendScreen
 from .art import ArtTile
+from .blame import BlameScreen, PickerScreen
+from .conflicts import ConflictScreen
+from .diffview import DiffScreen
 from .git import GRAPH_LIMIT, GRAPH_SCOPES, Branch, CommitDetail, Detail, GitError, GraphCommit, Repo, RepoState
 from .graph import GraphRow, RefLabel
+from .insights import StatsScreen
 from .orbit import OrbitView
+from .pages import Page, ReflogPage, StashPage, TagPage, TagScreen, WorktreePage
+from .rebase import RebaseScreen
 from .render import commit_view, detail_view, empty_detail, fuzzy, ref_pill, topbar
+from .runview import RunPanel
 from .screens import ChoiceScreen, ConfirmScreen, HelpScreen, PromptScreen, ThemeScreen
+from .search import SearchScreen
+from .services import ServiceHub
 from .widgets import BranchList, CursorList, FilterInput, GraphList
 
 _FOLLOW_HEAD = "\0head"
 _NARROW = 96  # below this width the side column is hidden
 _SHORT = 24  # below this height the art tile is hidden
-VIEWS = ("local", "remote", "cleanup", "graph")
+VIEWS = ("local", "remote", "cleanup", "graph", "stash", "tags", "worktrees", "reflog", "run")
+BRANCH_VIEWS = ("local", "remote", "cleanup")
+PAGES = ("stash", "tags", "worktrees", "reflog")
+_VIEW_LABELS = {
+    "local": "Local", "remote": "Remote", "cleanup": "Cleanup", "graph": "Graph", "stash": "Stash",
+    "tags": "Tags", "worktrees": "Worktrees", "reflog": "Reflog", "run": "Run",
+}
+_VIEW_TITLES = {
+    "local": "Local branches", "remote": "Remote branches", "cleanup": "Clean up", "graph": "Commit graph",
+    "stash": "Stashed changes", "tags": "Tags", "worktrees": "Worktrees", "reflog": "Where HEAD has been",
+    "run": "Run and watch",
+}
+AUTO_FETCH = (0, 5, 15, 30)  # minutes; W cycles through them
 _SCOPE_LABELS = {"all": "all branches", "local": "local branches", "current": "current branch only"}
 _JUST_COMMIT = "\0commit"  # the "no branch, just this commit" row of the go-to chooser
 ART_MODES = ("tile", "big", "off")  # v cycles through these
+
+
+def _repo_key(root) -> str:
+    return os.path.normcase(os.path.normpath(str(root)))
+
+
+def _repo_setting(name: str, root, default):
+    saved = config.load().get(name, {})
+    if isinstance(saved, dict):
+        return saved.get(_repo_key(root), default)
+    return default
+
+
+def _save_repo_setting(name: str, root, value) -> None:
+    saved = config.load().get(name, {})
+    if not isinstance(saved, dict):
+        saved = {}
+    saved[_repo_key(root)] = value
+    config.save(**{name: saved})
 
 
 def _plural(count: int, word: str) -> str:
@@ -90,9 +132,13 @@ MainScreen {
     background: $panel;
     padding: 0 1 0 0;
 }
+#tabs {
+    height: 1;
+    margin: 1 1 0 1;
+}
 #body {
     height: 1fr;
-    padding: 1 1 0 1;
+    padding: 0 1 0 1;
 }
 #left {
     width: 3fr;
@@ -148,7 +194,14 @@ MainScreen {
     width: 1fr;
     background: $panel;
 }
-#commits, #orbit, MainScreen.-graph #branches {
+#commits, #orbit, #stash-page, #tags-page, #worktrees-page, #reflog-page, #run, MainScreen.-page #branches {
+    display: none;
+}
+MainScreen.-v-stash #stash-page, MainScreen.-v-tags #tags-page, MainScreen.-v-worktrees #worktrees-page,
+MainScreen.-v-reflog #reflog-page, MainScreen.-v-run #run {
+    display: block;
+}
+MainScreen.-v-run #side {
     display: none;
 }
 MainScreen.-graph #commits {
@@ -195,6 +248,23 @@ class MainScreen(Screen[None]):
         Binding("2", "view('remote')", show=False),
         Binding("3", "view('cleanup')", show=False),
         Binding("4", "view('graph')", show=False),
+        Binding("5", "view('stash')", show=False),
+        Binding("6", "view('tags')", show=False),
+        Binding("7", "view('worktrees')", show=False),
+        Binding("8", "view('reflog')", show=False),
+        Binding("9", "view('run')", show=False),
+        Binding("o", "diff", show=False),
+        Binding("O", "diff_worktree", show=False),
+        Binding("B", "blame", show=False),
+        Binding("F", "find", show=False),
+        Binding("e", "amend", show=False),
+        Binding("E", "history", show=False),
+        Binding("C", "conflicts", show=False),
+        Binding("asterisk", "pin", show=False),
+        Binding("I", "insights", show=False),
+        Binding("S", "quick_stash", show=False),
+        Binding("W", "auto_fetch", show=False),
+        Binding("T", "tag", show=False),
         Binding("c", "cherry_pick", show=False),
         Binding("z", "three", show=False),
         Binding("r", "rename", show=False),
@@ -224,9 +294,17 @@ class MainScreen(Screen[None]):
         shape: str = art.DEFAULT_SHAPE,
         scope: str = "all",
         three: bool = False,
+        start_view: str = "local",
+        auto_fetch: int = 0,
     ) -> None:
         super().__init__()
         self.repo = repo
+        self._start_view = start_view if start_view in VIEWS else "local"
+        self.auto_fetch = auto_fetch if auto_fetch in AUTO_FETCH else 0
+        self._last_fetch = time.time()
+        self._fetching = False
+        self.pins: set[str] = set(_repo_setting("pins", repo.root, []))
+        self._prev_conflicts: int | None = None
         self.three = three  # draw the Graph tab in 3D
         self.scope = scope if scope in GRAPH_SCOPES else "all"  # which branches the graph follows
         self.graph_rows: list[GraphRow] = []
@@ -253,6 +331,7 @@ class MainScreen(Screen[None]):
 
     def compose(self) -> ComposeResult:
         yield Static(id="topbar")
+        yield Static(id="tabs")
         with Horizontal(id="body"):
             with Vertical(id="left"):
                 with Horizontal(id="filterbar"):
@@ -261,6 +340,11 @@ class MainScreen(Screen[None]):
                 yield BranchList(id="branches")
                 yield GraphList(id="commits")
                 yield OrbitView(id="orbit")
+                yield StashPage(id="stash-page")
+                yield TagPage(id="tags-page")
+                yield WorktreePage(id="worktrees-page")
+                yield ReflogPage(id="reflog-page")
+                yield RunPanel(id="run")
             with Vertical(id="side"):
                 with VerticalScroll(id="right", can_focus=False):
                     yield Static(id="detail")
@@ -276,11 +360,26 @@ class MainScreen(Screen[None]):
         self.tile = self.query_one(ArtTile)
         self.query_one("#right").border_title = "Details"
         self.query_one("#detail", Static).auto_links = False  # buttons keep the colours mogit gives them
+        self.query_one("#tabs", Static).auto_links = False
+        self.query_one("#topbar", Static).auto_links = False
+        self.pages: dict[str, Page] = {
+            "stash": self.query_one(StashPage),
+            "tags": self.query_one(TagPage),
+            "worktrees": self.query_one(WorktreePage),
+            "reflog": self.query_one(ReflogPage),
+        }
+        self.blist.pins = self.pins
+        self.run_panel = self.query_one(RunPanel)
+        self.run_panel.attach(self.app.services.group(self.repo.root))  # type: ignore[attr-defined]
+        self._view_classes()
         self.blist.focus()
         self._update_chrome()
         self._update_art()
         self.set_interval(0.1, self._tick)
+        self.set_interval(1.0, self._slow_tick)
         self.refresh_state(True)
+        if self._start_view != "local":
+            self.action_view(self._start_view)
 
     def on_resize(self, event: events.Resize) -> None:
         self.set_class(event.size.width < _NARROW, "-narrow")
@@ -299,6 +398,7 @@ class MainScreen(Screen[None]):
             mode == "off"
             or self.has_class("-narrow")
             or self.has_class("-no-detail")
+            or self.view == "run"
             or (mode == "tile" and self.has_class("-short"))
         )
         self.tile.playing = not hidden and self.app.app_focus
@@ -314,15 +414,32 @@ class MainScreen(Screen[None]):
         self.glist.refresh()
         self.orbit.retheme()
         self.tile.retheme()
+        for page in self.pages.values():
+            page.refresh()
+        self.run_panel.services.refresh()
+        self.run_panel.log_view._texts.clear()
+        self.run_panel.log_view.refresh()
         if self.view == "graph":
             self._show_commit(self.glist.current)
+        elif self.view in PAGES:
+            self.set_detail(self.page.detail(self.page.current))
         else:
             self._show_detail(self.blist.current)
 
     @property
+    def page(self) -> Page:
+        return self.pages[self.view]
+
+    @property
     def lst(self) -> CursorList:
-        """The list on screen: commits in the Graph tab, branches everywhere else."""
-        return self.glist if self.view == "graph" else self.blist
+        """The list on screen: commits in the Graph tab, a page's rows, or branches."""
+        if self.view == "graph":
+            return self.glist
+        if self.view in PAGES:
+            return self.pages[self.view]
+        if self.view == "run":
+            return self.run_panel.services
+        return self.blist
 
     def focus_list(self) -> None:
         if self.view == "graph" and self.three:
@@ -331,14 +448,28 @@ class MainScreen(Screen[None]):
             self.lst.focus()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        if action == "mark" and self.view == "graph":
-            return False  # nothing to mark in the graph: keep it out of the footer
+        if action == "mark" and self.view not in BRANCH_VIEWS:
+            return False  # nothing to mark here: keep it out of the footer
+        if action in ("switch", "new", "delete", "rename", "previous", "undo") and self.view in (*PAGES, "run"):
+            return False  # the tab's own keys take over; these act on branches
         return True
 
     def _tick(self) -> None:
         if self.busy:
             self._frame += 1
             self._update_topbar()
+
+    def _slow_tick(self) -> None:
+        self._update_topbar()  # uptimes and "fetched 2m ago" age
+        if (
+            self.auto_fetch
+            and not self.busy
+            and not self._fetching
+            and self.state is not None
+            and self.state.remotes
+            and time.time() - self._last_fetch >= self.auto_fetch * 60
+        ):
+            self._background_fetch()
 
     # ------------------------------------------------------- state / rows
 
@@ -364,6 +495,7 @@ class MainScreen(Screen[None]):
         self.refresh_state(False)
 
     def _apply_state(self, state: RepoState) -> None:
+        first = self.state is None
         self.state = state
         self._last_refresh = time.monotonic()
         keep = None
@@ -373,7 +505,17 @@ class MainScreen(Screen[None]):
             keep = self._pending_focus
         self._pending_focus = None
         self._rebuild(keep)
+        if self.view in PAGES:
+            self.page.reload()
         self._update_topbar()
+        self._update_chrome()
+        conflicts_before, self._prev_conflicts = self._prev_conflicts, state.conflicts
+        if state.conflicts and not conflicts_before:
+            if first:
+                self.notify(f"{_plural(state.conflicts, 'file')} with conflicts · C resolves them", severity="warning")
+            elif self.app.screen is self:
+                self.notify("There are conflicts · opening the resolver", severity="warning")
+                self.action_conflicts()
 
     def _rebuild(self, keep: str | None = None) -> None:
         state = self.state
@@ -382,6 +524,14 @@ class MainScreen(Screen[None]):
         if self.view == "graph":
             self._show_graph()
             self._ensure_graph()
+            return
+        if self.view in PAGES:
+            self.page.apply_filter(self.filter_text)
+            self._update_chrome()
+            return
+        if self.view == "run":
+            self.run_panel.set_filter(self.filter_text)
+            self._update_chrome()
             return
         remote = self.view == "remote"
         cleanup = self.view == "cleanup"
@@ -395,6 +545,7 @@ class MainScreen(Screen[None]):
         if cleanup:
             rows.sort(key=lambda b: not b.merged)  # stable: the safe ones first
         else:
+            rows.sort(key=lambda b: b.name not in self.pins)  # stable: pinned next
             rows.sort(key=lambda b: not b.is_current)  # stable: current branch first
 
         if self.filter_text:
@@ -417,19 +568,70 @@ class MainScreen(Screen[None]):
         )
         self._update_chrome()
 
+    def _tab_counts(self) -> dict[str, str]:
+        state = self.state
+        counts = {view: "" for view in VIEWS}
+        if state is not None:
+            counts.update(
+                local=str(len(state.local)),
+                remote=str(len(state.remote)),
+                cleanup=str(len(state.cleanup)),
+                stash=str(state.stashes) if state.stashes else "",
+            )
+        for view in ("tags", "worktrees"):
+            page = self.pages[view]
+            if page.loaded and (view == "tags" or len(page.all_rows) > 1):
+                counts[view] = str(len(page.all_rows))
+        group = self.run_panel.group
+        if group is not None and group.services:
+            counts["run"] = f"{len(group.running)}/{len(group.services)}"
+        return counts
+
+    def _paint_tabs(self) -> None:
+        counts = self._tab_counts()
+        group = self.run_panel.group
+        crashed = group is not None and any(s.status == "crashed" for s in group.services)
+        text = Text(no_wrap=True, overflow="ellipsis")
+        compact = self.size.width < 120
+        for number, view in enumerate(VIEWS, 1):
+            click = {"@click": f"screen.view('{view}')"}
+            label = _VIEW_LABELS[view]
+            count = counts[view]
+            active = view == self.view
+            if active:
+                text.append(f" {number} {label}", style=Style(color=p.BG, bgcolor=p.BLUE, bold=True, meta=click))
+                if count:
+                    text.append(f" {count}", style=Style(color=p.BG, bgcolor=p.BLUE, meta=click))
+                text.append(" ", style=Style(bgcolor=p.BLUE, meta=click))
+            else:
+                text.append(" " if compact else f" {number} ", style=Style(color=p.FAINT, meta=click))
+                text.append(label, style=Style(color=p.MUTED, meta=click))
+                if count:
+                    alert = view == "run" and crashed
+                    text.append(f" {count}", style=Style(color=p.RED if alert else p.FAINT, meta=click))
+                text.append(" ", style=Style(meta=click))
+            text.append(" ")
+        self.query_one("#tabs", Static).update(text)
+
     def _update_chrome(self) -> None:
         left = self.query_one("#left")
         state = self.state
-        counts = {
-            "local": f" {len(state.local)}" if state else " 0",
-            "remote": f" {len(state.remote)}" if state else " 0",
-            "cleanup": f" {len(state.cleanup)}" if state else " 0",
-            "graph": "",
-        }
-        on, off = f"bold {p.BLUE}", p.FAINT
-        left.border_title = f" [{p.BORDER}]│[/] ".join(
-            f"[{on if view == self.view else off}]{view.capitalize()}{counts[view]}[/]" for view in VIEWS
-        )
+        self._paint_tabs()
+        left.border_title = _VIEW_TITLES[self.view]
+        if self.view in PAGES:
+            page = self.page
+            notes = [f"{len(page.rows)} shown"] if self.filter_text else []
+            notes.append({
+                "stash": "enter applies · p pops · o diff",
+                "tags": "◆ annotated · ◇ lightweight",
+                "worktrees": "enter opens one in mogit",
+                "reflog": "u undoes to a point · ! lost commits",
+            }[self.view])
+            left.border_subtitle = " · ".join(notes)
+            return
+        if self.view == "run":
+            left.border_subtitle = "enter start/stop · n add · w problems only · / filter the log"
+            return
         if self.view == "graph":
             notes = [f"showing {_SCOPE_LABELS[self.scope]}"]
             if self.three:
@@ -456,9 +658,36 @@ class MainScreen(Screen[None]):
         left.border_subtitle = " · ".join(notes)
 
     def _update_topbar(self) -> None:
+        extra = Text(no_wrap=True)
+        group = getattr(self, "run_panel", None) and self.run_panel.group
+        if group:
+            crashed = [s.name for s in group.services if s.status == "crashed"]
+            running = group.running
+            click = {"@click": "screen.view('run')"}
+            if crashed:
+                extra.append(f"✕ {crashed[0]} crashed", style=Style(color=p.RED, bold=True, meta=click))
+                extra.append("  ")
+            if running:
+                errors = sum(s.errors for s in running)
+                extra.append(f"▶ {len(running)} running", style=Style(color=p.GREEN, meta=click))
+                if errors:
+                    extra.append(f" ✕{errors}", style=Style(color=p.RED, meta=click))
+                extra.append("  ")
+        if self.auto_fetch:
+            ago = int(time.time() - self._last_fetch)
+            when = "now" if ago < 60 else f"{ago // 60}m ago"
+            extra.append(f"⟳ {self.auto_fetch}m", style=p.CYAN)
+            extra.append(f" · fetched {when}  " if not self._fetching else " · fetching…  ", style=p.FAINT)
         self.query_one("#topbar", Static).update(
-            topbar(self.state, self.repo.name, self.busy, self._frame, self.size.width < _NARROW)
+            topbar(self.state, self.repo.name, self.busy, self._frame, self.size.width < _NARROW, extra)
         )
+
+    def services_changed(self) -> None:
+        self._update_topbar()
+        self._paint_tabs()
+
+    def page_loaded(self, page: Page) -> None:
+        self._update_chrome()
 
     def notify_error(self, message: str) -> None:
         self.notify(message.strip(), title="git", severity="error", timeout=10, markup=False)
@@ -473,7 +702,7 @@ class MainScreen(Screen[None]):
         return (branch.ref, branch.sha, base_sha)
 
     def on_branch_list_highlighted(self, event: BranchList.Highlighted) -> None:
-        if self.view != "graph":
+        if self.view in BRANCH_VIEWS:
             self._show_detail(event.branch)
 
     def on_graph_list_highlighted(self, event: GraphList.Highlighted) -> None:
@@ -500,7 +729,7 @@ class MainScreen(Screen[None]):
             return
         key = self._detail_key(branch)
         cached = self._detail_cache.get(key)
-        body.update(detail_view(branch, self.state, cached, cleanup=self.view == "cleanup"))
+        body.update(detail_view(branch, self.state, cached, cleanup=self.view == "cleanup", pinned=branch.name in self.pins))
         self.query_one("#right").scroll_home(animate=False)
         if cached is None:
             base_ref = self.state.base_ref
@@ -521,9 +750,9 @@ class MainScreen(Screen[None]):
             self._detail_cache.clear()
         self._detail_cache[key] = detail
         branch = self.blist.current
-        if branch is not None and self.state is not None and self._detail_key(branch) == key:
+        if self.view in BRANCH_VIEWS and branch is not None and self.state is not None and self._detail_key(branch) == key:
             self.query_one("#detail", Static).update(
-                detail_view(branch, self.state, detail, cleanup=self.view == "cleanup")
+                detail_view(branch, self.state, detail, cleanup=self.view == "cleanup", pinned=branch.name in self.pins)
             )
 
     # -------------------------------------------------------------- graph
@@ -839,9 +1068,8 @@ class MainScreen(Screen[None]):
                 self._pending_commit = commit or _FOLLOW_HEAD
                 if not self._start(label, run, on_error=on_error):
                     self._pending_commit = None
-            elif self._start(label, run, on_error=on_error) and self.view != "local":
-                self.view = "local"  # the branch you land on is listed there
-                self.blist.set_marks(set())
+            elif self._start(label, run, on_error=on_error) and self.view in ("remote", "cleanup"):
+                self.action_view("local")  # the branch you land on is listed there
 
         def blocked(error: GitError) -> bool:
             # Decide from git's own message, not self.state: files may have been
@@ -1060,13 +1288,13 @@ class MainScreen(Screen[None]):
 
         self._pending_focus = batch[0][0]
         if self._start("restoring", run):
-            if self.view == "remote":
-                self.view = "local"
+            if self.view != "local":
+                self.action_view("local")
         else:
             self._undo.append(batch)
 
     def action_mark(self) -> None:
-        if self.view == "graph":
+        if self.view not in BRANCH_VIEWS:
             return
         branch = self._selected(local_only="Marking")
         if branch is None:
@@ -1081,7 +1309,7 @@ class MainScreen(Screen[None]):
     def action_mark_stale(self) -> None:
         if self.state is None:
             return
-        if self.view in ("remote", "graph"):
+        if self.view not in ("local", "cleanup"):
             self.notify("Clean-up works on local branches · 3 opens the Cleanup tab", severity="warning")
             return
         stale = {b.name for b in self.blist.rows if b.stale and not b.worktree}
@@ -1146,16 +1374,30 @@ class MainScreen(Screen[None]):
         if view == self.view or view not in VIEWS:
             return
         self.view = view
-        self.set_class(view == "graph", "-graph")
+        self._view_classes()
         self.query_one("#right").border_title = "Commit" if view == "graph" else "Details"
         self.blist.set_marks(set())
-        if view != "graph":
+        if view in BRANCH_VIEWS:
             self.blist.cursor = 0
         if not isinstance(self.focused, Input):  # typing in the filter box carries on
             self.focus_list()
+        self.run_panel.visible_now = view == "run"
+        if view == "run":
+            self.run_panel._source = "unset"
+            self.run_panel.source_changed()
         self.refresh_bindings()
         self._update_art()
         self._rebuild(keep="")
+        if view in PAGES:
+            page = self.page
+            self.set_detail(page.detail(page.current) if page.loaded else empty_detail("Loading…"))
+            page.reload()
+
+    def _view_classes(self) -> None:
+        for name in VIEWS:
+            self.set_class(name == self.view, f"-v-{name}")
+        self.set_class(self.view == "graph", "-graph")
+        self.set_class(self.view not in BRANCH_VIEWS, "-page")
 
     def action_sort(self) -> None:
         if self.view == "graph":  # in the graph, s chooses which branches are drawn
@@ -1244,7 +1486,7 @@ class MainScreen(Screen[None]):
             self.notify(f"Copied {branch.name}", markup=False)
 
     def action_fetch(self) -> None:
-        self._start("fetching", self.repo.fetch, fresh=True)
+        self._start("fetching", self.repo.fetch, fresh=True, after=lambda: setattr(self, "_last_fetch", time.time()))
 
     def _own_branch(self, verb: str) -> Branch | None:
         """The branch pull and push act on: the highlighted one, or in the graph the one you are on."""
@@ -1374,6 +1616,359 @@ class MainScreen(Screen[None]):
             f"cherry-picking {commit.short}", lambda: repo.cherry_pick(commit.sha), "Cherry-pick commit", line
         )
 
+    # ------------------------------------------------------- page helpers
+
+    def set_detail(self, renderable: RenderableType) -> None:
+        if self._detail_timer is not None:
+            self._detail_timer.stop()
+            self._detail_timer = None
+        self.query_one("#detail", Static).update(renderable)
+        self.query_one("#right").scroll_home(animate=False)
+
+    def run_git(self, label: str, fn: Callable[[], str], after: Callable[[], None] | None = None) -> bool:
+        return self._start(label, fn, after=after)
+
+    def page_action(self, name: str) -> None:
+        """A button in a page's detail tile was clicked."""
+        if self.view in PAGES:
+            getattr(self.page, f"action_{name}")()
+
+    def goto_rev(self, sha: str, label: str) -> None:
+        """Move the working tree to a commit (detached), from a tag or the reflog."""
+        repo, back = self.repo, self.state.head if self.state else ""
+
+        def run() -> str:
+            message = repo.checkout_commit(sha)
+            return f"{message} ({label})\nYou are on no branch now · - goes back{f' to {back}' if back else ''}"
+
+        self._checkout(_FOLLOW_HEAD, f"going to {label}", run, commit=sha)
+
+    def reveal_commit(self, sha: str) -> None:
+        """Show a commit in the Graph tab, widening what the graph shows if it has to."""
+        if self.view != "graph":
+            self.action_view("graph")
+        if self.filter_text:
+            self.action_escape()
+        if self.glist.jump_to(sha):
+            return
+        if self._graph_sig is None or self._graph_wanted is not None:
+            self._pending_commit = sha  # still loading: land there when it arrives
+            return
+        if self.scope != "all":
+            self.scope = "all"
+            config.save(graph=self.scope)
+            self._pending_commit = sha
+            self._ensure_graph()
+            self._update_chrome()
+            self.notify("Showing all branches to find that commit")
+            return
+        self.notify("That commit is older than the graph goes · here is its diff")
+        self.open_commit_diff(sha, "")
+
+    def open_diff(self, title: Text | str, loader: Callable, *, rev: str | None, chip: str = "DIFF") -> None:
+        self.app.push_screen(DiffScreen(self.repo, title, loader, rev=rev, chip=chip))
+
+    def open_commit_diff(self, sha: str, subject: str) -> None:
+        repo = self.repo
+        known = self._known.get(sha)
+        parents = known.parents if known is not None else None
+        title = Text.assemble((sha[:7], p.BLUE), ("  ", ""), (subject or (known.subject if known else ""), Style(color=p.TEXT, bold=True)))
+        loader = lambda: repo.diff_commit(sha, parents if parents is not None else repo.diff_parents(sha))
+        self.open_diff(title, loader, rev=sha)
+
+    def open_repo(self, path: str) -> None:
+        self.app.open_repo(path)  # type: ignore[attr-defined]
+
+    # ------------------------------------------------------- tool actions
+
+    def action_diff(self) -> None:
+        if self.state is None:
+            return
+        if self.view in PAGES:
+            action = getattr(self.page, "action_diff", None)
+            if action is not None:
+                action()
+            return
+        if self.view == "graph":
+            row = self._commit_row()
+            if row is not None:
+                self.open_commit_diff(row.commit.sha, row.commit.subject)
+            return
+        branch = self._selected()
+        if branch is None:
+            return
+        if branch.is_current:
+            self.action_diff_worktree()
+            return
+        repo, ref = self.repo, branch.name
+        title = Text.assemble(
+            ("What merging ", p.MUTED), (ref, Style(color=p.TEXT, bold=True)),
+            (" into ", p.MUTED), (self._head_label(), Style(color=p.TEXT, bold=True)), (" would bring", p.MUTED),
+        )
+        self.open_diff(title, lambda: repo.diff_merge_preview(ref), rev=ref)
+
+    def action_diff_worktree(self) -> None:
+        repo = self.repo
+        title = Text("Your uncommitted changes", style=Style(color=p.TEXT, bold=True))
+        if self.state is not None and self.state.untracked:
+            title.append(f"  (+{_plural(self.state.untracked, 'new file')} not shown until added)", style=p.FAINT)
+        self.open_diff(title, repo.diff_worktree, rev="", chip="CHANGES")
+
+    def action_blame(self) -> None:
+        if self.state is None:
+            return
+        rev, label = "", "your files"
+        if self.view == "graph" and self.glist.current is not None:
+            commit = self.glist.current.commit
+            rev, label = commit.sha, commit.short
+        try:
+            files = self.repo.files(rev)
+        except GitError as error:
+            self.notify_error(str(error))
+            return
+        if rev:
+            detail = self._commit_cache.get(rev)
+            if detail is not None:  # the files this commit changed come first
+                changed = [f.path for f in detail.files if f.status != "D"]
+                files = changed + [f for f in files if f not in set(changed)]
+        repo = self.repo
+
+        def picked(path: str | None) -> None:
+            if path:
+                self.app.push_screen(BlameScreen(repo, path, rev))
+
+        self.app.push_screen(PickerScreen(f"Blame a file · {label}", files, placeholder="type part of a file name"), picked)
+
+    def action_find(self) -> None:
+        def found(sha: str | None) -> None:
+            if sha:
+                self.reveal_commit(sha)
+
+        self.app.push_screen(SearchScreen(self.repo), found)
+
+    def action_amend(self) -> None:
+        state = self.state
+        if state is None:
+            return
+        if not state.head_sha:
+            self.notify("There is no commit to amend yet", severity="warning")
+            return
+        if state.operation:
+            self.notify(f"Finish the {state.operation} first", severity="warning")
+            return
+        repo = self.repo
+
+        def answered(plan: AmendPlan | None) -> None:
+            if plan is not None:
+                if self.view == "graph":
+                    self._pending_commit = _FOLLOW_HEAD
+                self._start(
+                    "amending",
+                    lambda: repo.amend(plan.message, add=plan.add, unstage=plan.unstage, drop=plan.drop),
+                )
+
+        self.app.push_screen(AmendScreen(repo), answered)
+
+    def action_history(self) -> None:
+        state = self.state
+        if state is None:
+            return
+        if state.operation:
+            self.notify(f"Finish the {state.operation} first", severity="warning")
+            return
+        repo = self.repo
+        base, label = "", ""
+        if self.view == "graph" and self.glist.current is not None:
+            commit = self.glist.current.commit
+            if commit.head:
+                self.notify("Pick an older commit · E edits the commits after it", severity="warning")
+                return
+            if not repo.is_ancestor(commit.sha):
+                self.notify("That commit is not in your branch's history", severity="warning")
+                return
+            base, label = commit.sha, commit.short
+        else:
+            current = state.find(state.head) if state.head else None
+            if current is not None and current.upstream and not current.upstream_gone and current.ahead:
+                base, label = repo.merge_base("HEAD", current.upstream), current.upstream
+            elif current is not None and state.base_ref and current.base_ahead and not current.is_base:
+                base, label = repo.merge_base("HEAD", state.base_ref), state.base
+            else:
+                count = int(repo.git("rev-list", "--count", "HEAD", check=False).strip() or 0)
+                if count > 10:
+                    base = repo.git("rev-parse", "HEAD~10", check=False).strip()
+                    label = "the last 10 commits"
+                else:
+                    label = "the first commit"
+        try:
+            commits = repo.rebase_range(base)
+        except GitError as error:
+            self.notify_error(str(error))
+            return
+        if not commits:
+            self.notify("No commits to edit after that point", severity="warning")
+            return
+        if len(commits) > 300:
+            self.notify("That is more than 300 commits · pick a later commit in the graph and press E", severity="warning")
+            return
+        if any(len(c.parents) > 1 for c in commits):
+            self.notify("There are merge commits in that range · pick a commit after the last merge in the graph", severity="warning")
+            return
+        pushed = [
+            name for name in repo.git("branch", "-r", "--contains", commits[0].sha, "--format=%(refname:short)", check=False).split()
+            if not name.endswith("/HEAD")
+        ]
+
+        def answered(plan: list | None) -> None:
+            if plan:
+                if self.view == "graph":
+                    self._pending_commit = _FOLLOW_HEAD
+                self._start("rewriting history", lambda: repo.interactive_rebase(base, plan))
+
+        screen = RebaseScreen(repo, commits, base_label=label or base[:7], branch=state.head or "HEAD", pushed=pushed)
+        self.app.push_screen(screen, answered)
+
+    def action_conflicts(self) -> None:
+        state = self.state
+        if state is None:
+            return
+        operation = state.operation if state.operation in ("merge", "rebase", "cherry-pick", "revert") else ""
+        if not state.conflicts and not operation:
+            self.notify("No conflicts · nothing to resolve")
+            return
+        repo = self.repo
+
+        def answered(result: str | None) -> None:
+            self._prev_conflicts = 0  # a new round of conflicts opens the resolver again
+            if result == "continue" and operation:
+                self._start(f"continuing the {operation}", lambda: repo.continue_operation(operation))
+            elif result == "abort":
+                self.action_abort()
+            else:
+                self.refresh_state(False)
+
+        self.app.push_screen(ConflictScreen(repo, operation, state.head), answered)
+
+    def action_pin(self) -> None:
+        if self.view not in BRANCH_VIEWS:
+            self.notify("Pinning works on branches · 1 opens Local", severity="warning")
+            return
+        branch = self._selected(local_only="Pinning")
+        if branch is None:
+            return
+        self.pins ^= {branch.name}
+        _save_repo_setting("pins", self.repo.root, sorted(self.pins))
+        self.notify(f"Pinned {branch.name} to the top" if branch.name in self.pins else f"Unpinned {branch.name}", markup=False)
+        self._rebuild(keep=branch.name)
+        self._show_detail(self.blist.current)
+
+    def action_insights(self) -> None:
+        if self.state is None:
+            return
+
+        def answered(name: str | None) -> None:
+            if name:
+                self.action_view("local")
+                self._rebuild(keep=name)
+
+        self.app.push_screen(StatsScreen(self.state, self.pins), answered)
+
+    def action_quick_stash(self) -> None:
+        state = self.state
+        if state is None:
+            return
+        if not (state.dirty or state.untracked):
+            self.notify("No uncommitted changes to stash")
+            return
+        repo = self.repo
+
+        def answered(message: str | None) -> None:
+            if message is not None:
+                self._start("stashing", lambda: repo.stash_push(message))
+
+        body = Text.assemble(
+            ("Put your uncommitted changes (new files too) aside, leaving your files clean.\n", p.MUTED),
+            ("They wait in the Stash tab (5) until you apply them.", p.FAINT),
+        )
+        self.app.push_screen(PromptScreen("Stash changes", body, placeholder="what were you doing? (optional)", confirm="Stash"), answered)
+
+    def action_auto_fetch(self) -> None:
+        self.auto_fetch = AUTO_FETCH[(AUTO_FETCH.index(self.auto_fetch) + 1) % len(AUTO_FETCH)]
+        config.save(auto_fetch=self.auto_fetch)
+        if self.auto_fetch:
+            self._last_fetch = time.time()
+            self.notify(f"Fetching in the background every {self.auto_fetch} minutes · W changes it")
+        else:
+            self.notify("Background fetching is off")
+        self._update_topbar()
+
+    @work(thread=True, exclusive=True, group="autofetch")
+    def _background_fetch(self) -> None:
+        self._fetching = True
+        state = self.state
+        before = {b.name: b.sha for b in state.remote} if state else {}
+        try:
+            self.repo.git("fetch", "--all", "--prune", "--quiet", network=True)
+            after_state = self.repo.snapshot(fresh=True)
+        except GitError:
+            self._fetching = False
+            self._last_fetch = time.time()
+            return
+        news: list[str] = []
+        for branch in after_state.remote:
+            old = before.get(branch.name)
+            if old is None:
+                news.append(f"new branch {branch.name}")
+            elif old != branch.sha:
+                count = self.repo.git("rev-list", "--count", f"{old}..{branch.sha}", check=False).strip()
+                news.append(f"{branch.name}: {count or 'new'} new commit{'' if count == '1' else 's'}")
+        gone = [name for name in before if after_state.find(name) is None]
+        news += [f"{name} was deleted" for name in gone[:2]]
+        current = after_state.find(after_state.head) if after_state.head else None
+        self._call(self._fetched, after_state, news, current.behind if current else 0, current.name if current else "")
+
+    def _fetched(self, state: RepoState, news: list[str], behind: int, branch: str) -> None:
+        self._fetching = False
+        self._last_fetch = time.time()
+        if not self.busy:
+            self._apply_state(state)
+        if news:
+            lines = news[:4] + ([f"… and {len(news) - 4} more"] if len(news) > 4 else [])
+            if behind:
+                lines.append(f"Your branch {branch} is {behind} behind · p pulls")
+            self.notify("\n".join(lines), title="Remote changes", timeout=12, markup=False)
+        self._update_topbar()
+
+    def action_tag(self) -> None:
+        state = self.state
+        if state is None or not state.head_sha:
+            return
+        if self.view == "graph" and self.glist.current is not None:
+            commit = self.glist.current.commit
+            target, shown = commit.sha, Text.assemble((commit.short, p.BLUE), (f"  {commit.subject}", p.TEXT))
+        elif self.view in BRANCH_VIEWS and self.blist.current is not None:
+            branch = self.blist.current
+            target, shown = branch.ref, Text.assemble((branch.name, Style(color=p.TEXT, bold=True)), (f"  {branch.sha}  {branch.subject}", p.MUTED))
+        else:
+            target, shown = "HEAD", Text.assemble(("where you are  ", p.MUTED), (state.head_sha, p.BLUE))
+        repo = self.repo
+
+        def validate(name: str) -> str | None:
+            if not name:
+                return "Enter a tag name"
+            if not repo.valid_tag_name(name):
+                return "That is not a valid tag name"
+            if repo.git("rev-parse", "--verify", "--quiet", f"refs/tags/{name}", check=False).strip():
+                return "A tag with that name already exists"
+            return None
+
+        def answered(result: tuple[str, str | None] | None) -> None:
+            if result is not None:
+                name, message = result
+                self._start(f"tagging {name}", lambda: repo.tag_create(name, target, message), after=self.pages["tags"].reload)
+
+        self.app.push_screen(TagScreen(Text.assemble(("Tag ", p.MUTED), shown), validate), answered)
+
     def action_abort(self) -> None:
         if self.state is None:
             return
@@ -1413,14 +2008,82 @@ class MogitApp(App[None]):
         self._shape = str(settings.get("shape", art.DEFAULT_SHAPE))
         self._scope = str(settings.get("graph", "all"))
         self._three = settings.get("graph_view") == "3d"
+        fetch = settings.get("auto_fetch", 0)
+        self._auto_fetch = fetch if fetch in AUTO_FETCH else 0
+        self.services = ServiceHub()
+        self.start_root = repo.root
 
     def get_theme_variable_defaults(self) -> dict[str, str]:
         return dict(p.VARIABLE_DEFAULTS)
 
     def get_default_screen(self) -> Screen:
         return MainScreen(
-            self.repo, art_mode=self._art_mode, shape=self._shape, scope=self._scope, three=self._three
+            self.repo,
+            art_mode=self._art_mode,
+            shape=self._shape,
+            scope=self._scope,
+            three=self._three,
+            auto_fetch=self._auto_fetch,
         )
+
+    def _main(self) -> MainScreen | None:
+        return next((s for s in self.screen_stack if isinstance(s, MainScreen)), None)
+
+    def reveal_commit(self, sha: str) -> None:
+        """Close the tools on top and show a commit in the Graph tab."""
+        while not isinstance(self.screen, MainScreen) and len(self.screen_stack) > 1:
+            self.pop_screen()
+        main = self._main()
+        if main is not None:
+            main.reveal_commit(sha)
+
+    def open_repo(self, path: str) -> None:
+        """Switch mogit to another worktree (or repository)."""
+        try:
+            repo = Repo.open(path)
+        except GitError as error:
+            self.notify(str(error), severity="error", markup=False)
+            return
+        old = self._main()
+        if old is None:
+            return
+        self.repo = repo
+        mode = _repo_key(repo.root)  # one mode per folder: coming back finds the screen as you left it
+        if mode == _repo_key(self.start_root):
+            mode = "_default"
+        if mode not in self._modes and mode != "_default":
+            settings = dict(
+                art_mode=old.art_mode,
+                shape=old.tile.shape_name,
+                scope=old.scope,
+                three=old.three,
+                start_view="worktrees",
+                auto_fetch=old.auto_fetch,
+            )
+            self.add_mode(mode, lambda: MainScreen(repo, **settings))
+        self.switch_mode(mode)
+        main = self._main()
+        if main is not None and main.state is not None:
+            main.refresh_state(True)
+        self.notify(f"Now in {repo.root}", markup=False)
+
+    def action_quit(self) -> None:
+        running = self.services.running
+        if not running:
+            self.exit()
+            return
+        names = ", ".join(s.name for s in running[:4])
+        body = Text.assemble(
+            (f"{_plural(len(running), 'service')} still running: ", p.MUTED), (names, Style(color=p.TEXT, bold=True)),
+            ("\nThey are stopped when mogit quits.", p.YELLOW),
+        )
+
+        def answered(ok: bool | None) -> None:
+            if ok:
+                self.services.stop_all()
+                self.exit()
+
+        self.push_screen(ConfirmScreen("Quit mogit?", body, confirm="Stop them and quit"), answered)
 
     def on_mount(self) -> None:
         for theme in p.THEMES:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 
 def main() -> None:
@@ -41,6 +41,9 @@ def main() -> None:
 
     from .app import MogitApp
 
-    MogitApp(repo, theme=args.theme, art_mode="off" if args.no_art else None).run()
+    app = MogitApp(repo, theme=args.theme, art_mode="off" if args.no_art else None)
+    app.run()
+    if app.repo.root != repo.root:
+        print(f"You were last in the worktree at {app.repo.root}\n  cd \"{app.repo.root}\"")
     if args.demo:
         print(f"Demo repository left at {repo.root.parent}")

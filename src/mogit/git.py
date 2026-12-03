@@ -189,11 +189,241 @@ class RepoState:
         return next((b for b in self.branches if b.name == name), None)
 
 
-def _run(cwd: Path, args: tuple[str, ...], *, check: bool, timeout: int) -> str:
+@dataclass
+class Stash:
+    index: int
+    selector: str  # stash@{0}
+    sha: str
+    short: str
+    message: str
+    branch: str  # the branch it was made on
+    timestamp: int
+
+
+@dataclass
+class Tag:
+    name: str
+    sha: str  # the commit it points at
+    short: str
+    annotated: bool
+    message: str  # the tag's own message (annotated) or ""
+    subject: str  # the commit's subject
+    tagger: str
+    timestamp: int
+
+
+@dataclass
+class Worktree:
+    path: str
+    head: str
+    branch: str = ""  # short name, "" when detached
+    bare: bool = False
+    locked: str | None = None
+    prunable: str | None = None
+    current: bool = False
+    main: bool = False
+    changes: int | None = None  # files with changes, None when unknown
+    subject: str = ""
+
+
+@dataclass
+class ReflogEntry:
+    index: int
+    selector: str  # HEAD@{3}
+    sha: str
+    short: str
+    action: str  # checkout, commit, merge, reset, rebase, …
+    message: str
+    subject: str  # the commit's subject
+    timestamp: int
+    lost: bool = False  # on no branch or tag any more
+
+
+@dataclass
+class DiffLine:
+    kind: str  # " ", "+", "-", "@" (hunk header) or "\\" (no newline)
+    text: str
+    old: int | None = None
+    new: int | None = None
+
+
+@dataclass
+class FileDiff:
+    path: str
+    old_path: str = ""
+    status: str = "M"
+    lines: list[DiffLine] = field(default_factory=list)
+    binary: bool = False
+    insertions: int = 0
+    deletions: int = 0
+    truncated: bool = False
+
+
+@dataclass
+class BlameLine:
+    sha: str
+    author: str
+    timestamp: int
+    summary: str
+    number: int
+    text: str
+
+    @property
+    def uncommitted(self) -> bool:
+        return self.sha.startswith("0000000")
+
+
+@dataclass
+class SearchHit:
+    sha: str
+    short: str
+    subject: str
+    author: str
+    timestamp: int
+    refs: str
+
+
+@dataclass
+class StatusFile:
+    path: str
+    index: str  # X of git status: staged change
+    worktree: str  # Y of git status: unstaged change
+    orig: str = ""
+
+    @property
+    def untracked(self) -> bool:
+        return self.index == "?"
+
+    @property
+    def staged(self) -> bool:
+        return self.index not in (" ", "?", "!")
+
+    @property
+    def modified(self) -> bool:
+        return self.worktree not in (" ", "!") or self.untracked
+
+
+@dataclass
+class Conflict:
+    path: str
+    code: str  # UU, AA, DU, UD, AU, UA, DD
+
+    @property
+    def describe(self) -> str:
+        return {
+            "UU": "both changed",
+            "AA": "both added",
+            "DU": "deleted by us",
+            "UD": "deleted by them",
+            "AU": "added by us",
+            "UA": "added by them",
+            "DD": "both deleted",
+        }.get(self.code, self.code)
+
+
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+_DIFF_FILE_LINES = 4000
+_DIFF_TOTAL_LINES = 60000
+_REFLOG_ACTIONS = (
+    "checkout", "commit (amend)", "commit (merge)", "commit (initial)", "commit", "merge", "pull",
+    "rebase", "reset", "cherry-pick", "revert", "branch", "clone", "fetch",
+)
+
+
+def parse_diff(out: str) -> list[FileDiff]:
+    """Unified diff text (with a/ b/ prefixes) to files, hunks and numbered lines."""
+    files: list[FileDiff] = []
+    current: FileDiff | None = None
+    in_hunk = False
+    old = new = 0
+    total = 0
+    for raw in out.split("\n"):
+        line = raw.rstrip("\r")
+        if line.startswith("diff --git "):
+            rest = line[11:]
+            path = rest
+            if rest.startswith("a/") and " b/" in rest:
+                path = rest[2:].split(" b/", 1)[1]
+            current = FileDiff(path=_unquote(path))
+            files.append(current)
+            in_hunk = False
+            continue
+        if current is None:
+            continue
+        if line.startswith("@@"):
+            match = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+            if match:
+                old, new = int(match.group(1)), int(match.group(2))
+            in_hunk = True
+            if not current.truncated:
+                current.lines.append(DiffLine("@", line))
+            continue
+        if not in_hunk:
+            if line.startswith("new file mode"):
+                current.status = "A"
+            elif line.startswith("deleted file mode"):
+                current.status = "D"
+            elif line.startswith("rename from "):
+                current.old_path, current.status = _unquote(line[12:]), "R"
+            elif line.startswith("rename to "):
+                current.path = _unquote(line[10:])
+            elif line.startswith("copy from "):
+                current.old_path, current.status = _unquote(line[10:]), "C"
+            elif line.startswith("copy to "):
+                current.path = _unquote(line[8:])
+            elif line.startswith("new mode") and current.status == "M":
+                current.status = "T"
+            elif line.startswith("Binary files") or line.startswith("GIT binary patch"):
+                current.binary = True
+            elif line.startswith("+++ ") and line[4:] != "/dev/null":
+                current.path = _unquote(line[4:])[2:] if line[4:].startswith(("b/", '"b/')) else line[4:]
+            continue
+        kind = line[:1]
+        if kind not in ("+", "-", " ", "\\"):
+            continue
+        keep = not current.truncated
+        if keep and (len(current.lines) >= _DIFF_FILE_LINES or total >= _DIFF_TOTAL_LINES):
+            current.truncated = keep = False
+        if kind == "+":
+            current.insertions += 1
+            if keep:
+                current.lines.append(DiffLine("+", line[1:], None, new))
+            new += 1
+        elif kind == "-":
+            current.deletions += 1
+            if keep:
+                current.lines.append(DiffLine("-", line[1:], old, None))
+            old += 1
+        elif kind == " ":
+            if keep:
+                current.lines.append(DiffLine(" ", line[1:], old, new))
+            old += 1
+            new += 1
+        elif keep:
+            current.lines.append(DiffLine("\\", line[2:]))
+        total += keep
+    return files
+
+
+def _unquote(path: str) -> str:
+    if len(path) >= 2 and path[0] == path[-1] == '"':
+        path = path[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape", "replace")
+        try:
+            path = path.encode("latin-1").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+    return path
+
+
+def _run(
+    cwd: Path, args: tuple[str, ...], *, check: bool, timeout: int, env_extra: dict[str, str] | None = None
+) -> str:
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"  # never block the UI on a tty prompt
     env["GIT_OPTIONAL_LOCKS"] = "0"  # background refreshes must not take locks
     env["LC_ALL"] = "C"  # stable, English messages
+    if env_extra:
+        env.update(env_extra)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
         proc = subprocess.run(
@@ -244,12 +474,15 @@ class Repo:
         top, git_dir = out.strip().splitlines()[:2]
         return cls(Path(top), Path(git_dir))
 
-    def git(self, *args: str, check: bool = True, network: bool = False) -> str:
+    def git(
+        self, *args: str, check: bool = True, network: bool = False, env: dict[str, str] | None = None
+    ) -> str:
         return _run(
             self.root,
             args,
             check=check,
             timeout=_NETWORK_TIMEOUT if network else _LOCAL_TIMEOUT,
+            env_extra=env,
         )
 
     # ------------------------------------------------------------------ read
@@ -511,19 +744,9 @@ class Repo:
         detail.contained = [_shorten(ref) for ref in refs if not ref.endswith("/HEAD")]
         if len(counts) == 2 and counts[0].isdigit() and counts[1].isdigit():
             detail.behind, detail.ahead = int(counts[0]), int(counts[1])
-        stats: list[tuple[int | None, int | None]] = []
-        for line in changes.splitlines():
-            if line.startswith(":"):
-                meta, _, paths = line.partition("\t")
-                status = meta.split()[-1][:1]
-                detail.files.append(FileChange(status, paths.split("\t")[-1]))
-            elif line[:1].isdigit() or line.startswith("-\t"):
-                added, removed = line.split("\t", 2)[:2]
-                stats.append((int(added), int(removed)) if added.isdigit() and removed.isdigit() else (None, None))
-        for change, (added, removed) in zip(detail.files, stats):  # both lists are in the same order
-            change.insertions, change.deletions = added, removed
-            detail.insertions += added or 0
-            detail.deletions += removed or 0
+        detail.files = _changes(changes)
+        detail.insertions = sum(change.insertions or 0 for change in detail.files)
+        detail.deletions = sum(change.deletions or 0 for change in detail.files)
         return detail
 
     def valid_branch_name(self, name: str) -> bool:
@@ -627,6 +850,474 @@ class Repo:
     def abort(self, operation: str) -> str:
         self.git(operation, "--abort")
         return f"Aborted {operation}"
+
+    def branch_at(self, name: str, start: str) -> str:
+        """Create a branch without switching to it."""
+        self.git("branch", name, start)
+        return f"Created {name} at {start[:7]}"
+
+    # ---------------------------------------------------------------- stash
+
+    def stashes(self) -> list[Stash]:
+        out = self.git("stash", "list", "--format=%gd%x1f%H%x1f%h%x1f%gs%x1f%ct", check=False)
+        found: list[Stash] = []
+        for index, line in enumerate(out.splitlines()):
+            parts = line.split(SEP)
+            if len(parts) != 5:
+                continue
+            selector, sha, short, subject, when = parts
+            branch, message = "", subject
+            if match := re.match(r"^(?:WIP on|On) ([^:]+): ?(.*)$", subject):
+                branch, message = match.group(1), match.group(2)
+                if subject.startswith("WIP on") and " " in message:
+                    message = "WIP · " + message.split(" ", 1)[1]
+            found.append(Stash(index, f"stash@{{{index}}}", sha, short, message, branch, int(when or 0)))
+        return found
+
+    def stash_files(self, selector: str) -> list[FileChange]:
+        args = ("stash", "show", "-r", "-M", "--raw", "--numstat", selector)
+        out = self.git(*args[:2], "--include-untracked", *args[2:], check=False)
+        if not out.strip():
+            out = self.git(*args, check=False)  # git before 2.32 has no --include-untracked here
+        return _changes(out)
+
+    def stash_push(self, message: str, *, untracked: bool = True) -> str:
+        args = ["stash", "push"]
+        if untracked:
+            args.append("--include-untracked")
+        if message:
+            args += ["-m", message]
+        out = self.git(*args)
+        if "No local changes" in out:
+            raise GitError("No local changes to stash")
+        return f"Stashed your changes{f' as “{message}”' if message else ''}"
+
+    def stash_apply(self, selector: str, *, pop: bool = False) -> str:
+        self.git("stash", "pop" if pop else "apply", selector)
+        return f"{'Popped' if pop else 'Applied'} {selector}"
+
+    def stash_drop(self, selector: str) -> str:
+        self.git("stash", "drop", selector)
+        return f"Dropped {selector}"
+
+    def stash_branch(self, name: str, selector: str) -> str:
+        self.git("stash", "branch", name, selector)
+        return f"Created {name} from {selector} and applied it"
+
+    # ----------------------------------------------------------------- tags
+
+    def tags(self) -> list[Tag]:
+        fields = [
+            "%(refname:short)", "%(objecttype)", "%(objectname)", "%(*objectname)",
+            "%(contents:subject)", "%(*contents:subject)", "%(taggername)", "%(authorname)",
+            "%(creatordate:unix)",
+        ]
+        out = self.git(
+            "for-each-ref", "--sort=-creatordate", "--format=" + "%1f".join(fields), "refs/tags", check=False
+        )
+        found: list[Tag] = []
+        for line in out.splitlines():
+            parts = line.split(SEP)
+            if len(parts) != len(fields):
+                continue
+            name, kind, sha, peeled, subject, peeled_subject, tagger, author, when = parts
+            annotated = kind == "tag"
+            target = peeled or sha
+            found.append(
+                Tag(
+                    name=name,
+                    sha=target,
+                    short=target[:7],
+                    annotated=annotated,
+                    message=subject if annotated else "",
+                    subject=peeled_subject if annotated else subject,
+                    tagger=tagger if annotated else author,
+                    timestamp=int(when or 0),
+                )
+            )
+        return found
+
+    def tag_create(self, name: str, target: str, message: str | None) -> str:
+        if message is None:
+            self.git("tag", name, target)
+            return f"Tagged {target[:7]} as {name}"
+        self.git("tag", "--annotate", name, "-m", message or name, target)
+        return f"Tagged {target[:7]} as {name} (annotated)"
+
+    def tag_delete(self, name: str) -> str:
+        self.git("tag", "--delete", name)
+        return f"Deleted tag {name}"
+
+    def tag_push(self, name: str, remote: str) -> str:
+        self.git("push", remote, f"refs/tags/{name}", network=True)
+        return f"Pushed tag {name} to {remote}"
+
+    def tag_delete_remote(self, name: str, remote: str) -> str:
+        self.git("push", remote, "--delete", f"refs/tags/{name}", network=True)
+        return f"Deleted tag {name} on {remote}"
+
+    def valid_tag_name(self, name: str) -> bool:
+        if not name or name.startswith("-"):
+            return False
+        try:
+            self.git("check-ref-format", f"refs/tags/{name}")
+        except GitError:
+            return False
+        return True
+
+    # ------------------------------------------------------------ worktrees
+
+    def worktrees(self) -> list[Worktree]:
+        out = self.git("worktree", "list", "--porcelain", check=False)
+        found: list[Worktree] = []
+        here = os.path.normcase(os.path.normpath(str(self.root)))
+        for block in out.strip().split("\n\n"):
+            tree: Worktree | None = None
+            for line in block.splitlines():
+                key, _, value = line.partition(" ")
+                if key == "worktree":
+                    tree = Worktree(path=os.path.normpath(value), head="")
+                elif tree is None:
+                    continue
+                elif key == "HEAD":
+                    tree.head = value
+                elif key == "branch":
+                    tree.branch = _shorten(value)
+                elif key == "bare":
+                    tree.bare = True
+                elif key == "locked":
+                    tree.locked = value or "locked"
+                elif key == "prunable":
+                    tree.prunable = value or "its folder is gone"
+            if tree is not None:
+                tree.current = os.path.normcase(tree.path) == here
+                tree.main = not found
+                found.append(tree)
+
+        def inspect(tree: Worktree) -> None:
+            if tree.bare or tree.prunable or not Path(tree.path).is_dir():
+                return
+            status = _run(Path(tree.path), ("status", "--porcelain"), check=False, timeout=_LOCAL_TIMEOUT)
+            tree.changes = len(status.splitlines())
+            if tree.head:
+                tree.subject = self.git("show", "-s", "--format=%s", tree.head, "--", check=False).strip()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(inspect, found))
+        return found
+
+    def worktree_add(self, path: str, branch: str, *, create: bool, start: str = "") -> str:
+        if create:
+            args = ["worktree", "add", "-b", branch, path]
+            if start:
+                args.append(start)
+        else:
+            args = ["worktree", "add", path, branch]
+        self.git(*args)
+        return f"New worktree for {branch} at {path}"
+
+    def worktree_remove(self, path: str, *, force: bool = False) -> str:
+        self.git("worktree", "remove", *(["--force"] if force else []), path)
+        return f"Removed the worktree at {path}"
+
+    def worktree_prune(self) -> str:
+        self.git("worktree", "prune")
+        return "Pruned worktrees whose folders are gone"
+
+    # --------------------------------------------------------------- reflog
+
+    def reflog(self, limit: int = 400) -> list[ReflogEntry]:
+        out = self.git(
+            "reflog", f"-n{limit}", "--date=unix", "--format=%H%x1f%h%x1f%gd%x1f%gs%x1f%s", check=False
+        )
+        entries: list[ReflogEntry] = []
+        for index, line in enumerate(out.splitlines()):
+            parts = line.split(SEP)
+            if len(parts) != 5:
+                continue
+            sha, short, selector, message, subject = parts
+            when = re.search(r"\{(\d+)\}", selector)
+            action, _, rest = message.partition(": ")
+            if not rest:
+                action, rest = "", message
+            for known in _REFLOG_ACTIONS:
+                if action.startswith(known):
+                    action = known
+                    break
+            entries.append(
+                ReflogEntry(index, f"HEAD@{{{index}}}", sha, short, action or "update", rest, subject,
+                            int(when.group(1)) if when else 0)
+            )
+        if entries:
+            oldest = min((e.timestamp for e in entries if e.timestamp), default=0)
+            since = [f"--since={oldest - 86400 * 30}"] if oldest else []
+            reachable = set(
+                self.git("rev-list", "--branches", "--tags", "--remotes", *since, check=False).split()
+            )
+            if reachable:
+                for entry in entries:
+                    entry.lost = entry.sha not in reachable and not self._reachable(entry.sha)
+        return entries
+
+    def _reachable(self, sha: str) -> bool:
+        """Slow path for an old commit the bounded walk above did not reach."""
+        out = self.git("for-each-ref", "--count=1", "--contains", sha, "--format=%(refname)",
+                       "refs/heads", "refs/tags", "refs/remotes", check=False)
+        return bool(out.strip())
+
+    def reset_keep(self, sha: str) -> str:
+        """Move the current branch (or HEAD) to ``sha``, keeping local changes."""
+        self.git("reset", "--keep", sha)
+        return f"Moved back to {sha[:7]} · your uncommitted changes are kept"
+
+    # ---------------------------------------------------------------- diffs
+
+    def _diff(self, *args: str) -> list[FileDiff]:
+        out = self.git(
+            "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+            "diff", "--no-color", "--no-ext-diff", "-M", "--src-prefix=a/", "--dst-prefix=b/", *args,
+            check=False,
+        )
+        return parse_diff(out)
+
+    def diff_commit(self, sha: str, parents: tuple[str, ...] = ()) -> list[FileDiff]:
+        return self._diff(parents[0] if parents else EMPTY_TREE, sha, "--")
+
+    def diff_parents(self, sha: str) -> tuple[str, ...]:
+        return tuple(self.git("show", "-s", "--format=%P", sha, "--", check=False).split())
+
+    def diff_merge_preview(self, ref: str) -> list[FileDiff]:
+        """What merging ``ref`` would bring: its changes since it split from HEAD."""
+        return self._diff(f"HEAD...{ref}", "--")
+
+    def diff_worktree(self) -> list[FileDiff]:
+        """Everything not committed yet, staged or not (untracked files are listed by status)."""
+        has_head = bool(self.git("rev-parse", "--verify", "--quiet", "HEAD", check=False).strip())
+        return self._diff(*(("HEAD",) if has_head else ("--cached",)), "--")
+
+    def diff_stash(self, selector: str) -> list[FileDiff]:
+        files = self._diff(f"{selector}^1", selector, "--")
+        if self.git("rev-parse", "--verify", "--quiet", f"{selector}^3", check=False).strip():
+            files += self._diff(EMPTY_TREE, f"{selector}^3", "--")  # the untracked files it saved
+        return files
+
+    # ------------------------------------------------------- files / blame
+
+    def files(self, rev: str = "") -> list[str]:
+        if rev:
+            out = self.git("ls-tree", "-r", "--name-only", "-z", rev, check=False)
+        else:
+            out = self.git("ls-files", "-z", check=False)
+        return [name for name in out.split("\0") if name]
+
+    def blame(self, path: str, rev: str = "") -> list[BlameLine]:
+        out = self.git("blame", "--porcelain", *([rev] if rev else []), "--", path)
+        info: dict[str, dict[str, str]] = {}
+        lines: list[BlameLine] = []
+        sha = ""
+        number = 0
+        for line in out.split("\n"):
+            if line.startswith("\t"):
+                meta = info.get(sha, {})
+                lines.append(
+                    BlameLine(
+                        sha=sha,
+                        author=meta.get("author", ""),
+                        timestamp=int(meta.get("author-time", "0") or 0),
+                        summary=meta.get("summary", ""),
+                        number=number,
+                        text=line[1:].rstrip("\r"),
+                    )
+                )
+                continue
+            head = line.split(" ")
+            if len(head) >= 3 and len(head[0]) == 40 and all(c in "0123456789abcdef" for c in head[0]):
+                sha, number = head[0], int(head[2])
+                info.setdefault(sha, {})
+            elif sha and " " in line:
+                key, _, value = line.partition(" ")
+                info[sha][key] = value
+        return lines
+
+    # --------------------------------------------------------------- search
+
+    def search(self, mode: str, text: str, limit: int = 300) -> list[SearchHit]:
+        """Commits on any branch whose message, author, code or file path matches."""
+        args = ["log", "--all", f"-n{limit}", "--decorate=short", "--format=%H%x1f%h%x1f%an%x1f%ct%x1f%D%x1f%s"]
+        if mode == "author":
+            args += ["-i", f"--author={text}"]
+        elif mode == "code":
+            args += [f"-S{text}"]
+        elif mode == "file":
+            args += ["--", f":(icase)*{text}*"]
+        else:
+            args += ["-i", "--fixed-strings", f"--grep={text}"]
+        if mode != "file":
+            args.append("--")
+        out = self.git(*args, check=False)
+        hits: list[SearchHit] = []
+        for line in out.splitlines():
+            parts = line.split(SEP, 5)
+            if len(parts) == 6:
+                sha, short, author, when, refs, subject = parts
+                hits.append(SearchHit(sha, short, subject, author, int(when or 0), refs))
+        return hits
+
+    # ---------------------------------------------------------------- amend
+
+    def status_files(self) -> list[StatusFile]:
+        out = self.git("status", "--porcelain=v1", "-z", "--untracked-files=all")
+        found: list[StatusFile] = []
+        items = out.split("\0")
+        index = 0
+        while index < len(items):
+            item = items[index]
+            index += 1
+            if len(item) < 4:
+                continue
+            x, y, path = item[0], item[1], item[3:]
+            orig = ""
+            if x in "RC":
+                orig = items[index] if index < len(items) else ""
+                index += 1
+            found.append(StatusFile(path, x, y, orig))
+        return found
+
+    def head_message(self) -> str:
+        return self.git("log", "-1", "--format=%B", "HEAD", "--", check=False).rstrip("\n")
+
+    def head_files(self) -> list[FileChange]:
+        parents = self.diff_parents("HEAD")
+        out = self.git(
+            "diff-tree", "-r", "-M", "--raw", "--numstat", "--no-commit-id",
+            parents[0] if parents else EMPTY_TREE, "HEAD", check=False,
+        )
+        return _changes(out)
+
+    def head_pushed(self) -> list[str]:
+        """Remote branches that already contain HEAD: amending would rewrite shared history."""
+        out = self.git("branch", "-r", "--contains", "HEAD", "--format=%(refname:short)", check=False)
+        return [name for name in out.split() if not name.endswith("/HEAD")]
+
+    def amend(self, message: str, *, add: list[str], unstage: list[str], drop: list[str]) -> str:
+        if drop:
+            if not self.diff_parents("HEAD"):
+                raise GitError("Files can't be taken out of the very first commit")
+            self.git("reset", "-q", "HEAD~", "--", *drop)
+        if unstage:
+            self.git("restore", "--staged", "--", *unstage)
+        if add:
+            self.git("add", "--", *add)
+        path = self.git_dir / "MOGIT_AMEND_MSG"
+        path.write_text(message.rstrip() + "\n", encoding="utf-8")
+        try:
+            self.git("commit", "--amend", "--allow-empty", "--cleanup=strip", "-F", str(path))
+        finally:
+            path.unlink(missing_ok=True)
+        return "Amended the last commit"
+
+    # ------------------------------------------------- interactive rebase
+
+    def rebase_range(self, base: str) -> list[GraphCommit]:
+        """Commits after ``base`` up to HEAD, oldest first ("" means from the very first commit)."""
+        spec = f"{base}..HEAD" if base else "HEAD"
+        out = self.git("log", "--reverse", "-n1000", "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ct%x1f%s", spec, "--")
+        commits: list[GraphCommit] = []
+        for line in out.splitlines():
+            parts = line.split(SEP, 5)
+            if len(parts) == 6:
+                sha, short, parents, author, when, subject = parts
+                commits.append(GraphCommit(sha, short, tuple(parents.split()), subject, author, int(when or 0)))
+        return commits
+
+    def merge_base(self, a: str, b: str) -> str:
+        return self.git("merge-base", a, b, check=False).strip()
+
+    def is_ancestor(self, ancestor: str, of: str = "HEAD") -> bool:
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        proc = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", ancestor, of],
+            cwd=self.root, capture_output=True, stdin=subprocess.DEVNULL, creationflags=flags,
+        )
+        return proc.returncode == 0
+
+    def interactive_rebase(self, base: str, plan: list[tuple[str, str, str | None]]) -> str:
+        """Rewrite the commits after ``base`` following ``plan``: (action, sha, new message or None).
+
+        Actions are pick, squash, fixup and drop. A new message is applied right after
+        its commit (or after the squash that folds it in) with ``commit --amend``.
+        """
+        work = self.git_dir / "mogit-rebase"
+        work.mkdir(exist_ok=True)
+        for old in work.glob("*"):
+            old.unlink()
+        lines: list[str] = []
+        for number, (action, sha, message) in enumerate(plan):
+            lines.append(f"{action} {sha}")
+            if message is not None and action != "drop":
+                note = work / f"message-{number}.txt"
+                note.write_text(message.rstrip() + "\n", encoding="utf-8")
+                quoted = "'" + note.as_posix().replace("'", "'\\''") + "'"
+                lines.append(f"exec git commit --amend --only --allow-empty --cleanup=strip -q -F {quoted}")
+        if not any(action != "drop" for action, _, _ in plan):
+            lines.append("noop")
+        todo = work / "todo"
+        todo.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        editor = "cp '" + todo.as_posix().replace("'", "'\\''") + "'"
+        args = ["rebase", "--interactive", "--autostash", *(["--root"] if not base else [base])]
+        self.git(*args, env={"GIT_SEQUENCE_EDITOR": editor, "GIT_EDITOR": "true"})
+        return "History rewritten"
+
+    # ------------------------------------------------------------ conflicts
+
+    def conflicts(self) -> list[Conflict]:
+        out = self.git("status", "--porcelain=v2", "-z")
+        found: list[Conflict] = []
+        for item in out.split("\0"):
+            if item.startswith("u "):
+                parts = item.split(" ", 10)
+                if len(parts) == 11:
+                    found.append(Conflict(parts[10], parts[1]))
+        return found
+
+    def take_side(self, conflict: Conflict, side: str) -> str:
+        """Resolve a whole file with ``ours`` or ``theirs``; a side that deleted it deletes it."""
+        deleted = (side == "ours" and conflict.code in ("DU", "DD")) or (
+            side == "theirs" and conflict.code in ("UD", "DD")
+        )
+        if deleted:
+            self.git("rm", "--quiet", "--", conflict.path)
+        else:
+            self.git("checkout", f"--{side}", "--", conflict.path)
+            self.git("add", "--", conflict.path)
+        return f"{conflict.path}: kept {side}"
+
+    def mark_resolved(self, path: str) -> str:
+        if (self.root / path).exists():
+            self.git("add", "--", path)
+        else:
+            self.git("rm", "--quiet", "--cached", "--", path)
+        return f"Marked {path} as resolved"
+
+    def continue_operation(self, operation: str) -> str:
+        self.git(operation, "--continue", env={"GIT_EDITOR": "true"})
+        return f"Continued the {operation}"
+
+
+def _changes(out: str) -> list[FileChange]:
+    """Files from ``--raw --numstat`` output: the raw lines, then the counts in the same order."""
+    files: list[FileChange] = []
+    stats: list[tuple[int | None, int | None]] = []
+    for line in out.splitlines():
+        if line.startswith(":"):
+            meta, _, paths = line.partition("\t")
+            files.append(FileChange(meta.split()[-1][:1], paths.split("\t")[-1]))
+        elif line[:1].isdigit() or line.startswith("-\t"):
+            added, removed = line.split("\t", 2)[:2]
+            stats.append((int(added), int(removed)) if added.isdigit() and removed.isdigit() else (None, None))
+    for change, (added, removed) in zip(files, stats):
+        change.insertions, change.deletions = added, removed
+    return files
 
 
 def _shorten(ref: str) -> str:

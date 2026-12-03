@@ -17,7 +17,8 @@ from textual.widgets import Input, Static
 from . import palette as p
 
 _MODAL_CSS = """
-ConfirmScreen, PromptScreen, HelpScreen, ThemeScreen, ChoiceScreen {
+ConfirmScreen, PromptScreen, HelpScreen, ThemeScreen, ChoiceScreen, PickerScreen, SearchScreen,
+AmendScreen, MessageScreen, StatsScreen, TagScreen, ServiceScreen {
     align: center middle;
     background: $background 70%;
 }
@@ -245,8 +246,9 @@ HELP = [
         [
             ("↑ ↓  j k", "move"),
             ("g  G", "first / last"),
-            ("tab", "next view (shift+tab: back)"),
+            ("tab", "next tab (shift+tab: back)"),
             ("1 2 3 4", "local / remote / cleanup / graph"),
+            ("5 6 7 8 9", "stash / tags / worktrees / reflog / run"),
             ("/", "filter (esc clears)"),
             ("s", "sort: recent / name"),
             ("i", "toggle detail pane"),
@@ -262,6 +264,23 @@ HELP = [
             ("d", "delete (or all marked)"),
             ("u", "undo last delete"),
             ("y", "copy name"),
+            ("*", "pin to the top"),
+            ("I", "insights: every branch at a glance"),
+        ],
+    ),
+    (
+        "Tools",
+        [
+            ("o", "diff of what is selected"),
+            ("O", "your uncommitted changes"),
+            ("B", "blame a file"),
+            ("F", "find commits: message, author, code, file"),
+            ("e", "amend the last commit"),
+            ("E", "edit history (reorder, squash, reword, drop)"),
+            ("C", "resolve conflicts"),
+            ("S", "stash your changes"),
+            ("T", "tag a commit"),
+            ("W", "fetch in the background: off / 5 / 15 / 30 min"),
         ],
     ),
     (
@@ -280,6 +299,32 @@ HELP = [
             ("z", "3D graph on / off"),
             ("← →", "3D: turn it by hand"),
             ("space", "3D: pause / resume the spin"),
+        ],
+    ),
+    (
+        "Stash · Tags · Worktrees · Reflog",
+        [
+            ("enter", "apply / go to / open / go to"),
+            ("p  b", "stash: pop / branch from it"),
+            ("P  n", "tags: push / new tag"),
+            ("n  x", "worktrees: new / prune"),
+            ("u", "reflog: undo to that point"),
+            ("n", "reflog: keep it as a branch"),
+            ("space", "tags, reflog: show in graph"),
+            ("d", "drop / delete / remove"),
+        ],
+    ),
+    (
+        "Run",
+        [
+            ("enter", "start / stop the service"),
+            ("r  a", "restart / all on or off"),
+            ("n  e  d", "add / edit / remove a service"),
+            ("o", "open its address in a browser"),
+            ("w", "problems only (errors, warnings)"),
+            ("/", "filter the log"),
+            ("J K  space", "scroll the log / jump to the end"),
+            ("c  y  L", "clear / copy / wrap lines"),
         ],
     ),
     (
@@ -317,7 +362,7 @@ HELP = [
 
 class HelpScreen(ModalScreen[None]):
     DEFAULT_CSS = _MODAL_CSS + """
-    HelpScreen .dialog { width: 88; overflow-y: auto; scrollbar-size-vertical: 1; }
+    HelpScreen .dialog { width: 120; max-width: 96%; overflow-y: auto; scrollbar-size-vertical: 1; }
     HelpScreen .dialog Static { height: auto; }
     """
     BINDINGS = [
@@ -333,7 +378,7 @@ class HelpScreen(ModalScreen[None]):
         columns = Table.grid(expand=True, padding=(0, 3))
         columns.add_column(ratio=1)
         columns.add_column(ratio=1)
-        halves = [HELP[:3], HELP[3:]]
+        halves = [HELP[:4], HELP[4:]]
         cells = []
         for half in halves:
             parts: list[RenderableType] = []
