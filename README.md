@@ -1,6 +1,6 @@
 # mogit
 <p align="center">
-  <img src="https://pin.it/3eSSkYlol" alt="mogit logo" width="800">
+  <img src="https://drive.google.com/file/d/1a2GmjdNhhboZ7f6eAPurZnTvWhZzYVRa/view?usp=drivesdk" alt="mogit logo" width="800">
 </p>
 
 A branch-first git TUI, built with [Textual](https://textual.textualize.io/).
